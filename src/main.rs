@@ -60,13 +60,8 @@ fn graphics_info(cc: &eframe::CreationContext<'_>) -> String {
         return "unknown".to_owned();
     };
     // SAFETY: eframe makes the OpenGL context current before creating the app.
-    unsafe {
-        format!(
-            "OpenGL {}, {}",
-            gl.get_parameter_string(glow::VERSION),
-            gl.get_parameter_string(glow::RENDERER)
-        )
-    }
+    let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+    format!("OpenGL, {renderer}")
 }
 
 #[cfg(windows)]
