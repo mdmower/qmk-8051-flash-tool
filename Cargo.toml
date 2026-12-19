@@ -1,0 +1,25 @@
+[package]
+name = "qmk-8051-flash-tool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Flash tool for keyboards that run qmk-8051 firmware"
+repository = "https://github.com/mdmower/qmk-8051-flash-tool"
+license = "GPL-3.0-or-later"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# eframe's "wayland" feature doesn't enable these winit features. "wayland-dlopen" avoids linking
+# directly to libwayland so the binary starts on systems without it. "wayland-csd-adwaita" draws
+# client-side title bars on Wayland desktops that don't provide them (like GNOME).
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "parking_lot", "std", "wgsl"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

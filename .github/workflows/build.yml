@@ -1,0 +1,69 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-22.04
+          - target: linux-arm64
+            runner: ubuntu-22.04-arm
+          - target: windows-x64
+            runner: windows-2025
+          - target: windows-arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc -vV
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: qmk-8051-flash-tool-${{ matrix.target }}
+          path: |
+            target/release/qmk-8051-flash-tool
+            target/release/qmk-8051-flash-tool.exe
+          if-no-files-found: error
+
+      - name: Install screenshot tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick libegl1 libgl1 libgl1-mesa-dri libxkbcommon-x11-0 x11-utils xauth xvfb
+
+      - name: Open the window (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 1024x768x24" .github/scripts/screenshot.sh target/release/qmk-8051-flash-tool screenshot.png
+
+      - name: Open the window (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/screenshot.ps1 -Exe target/release/qmk-8051-flash-tool.exe -Out screenshot.png
+
+      - name: Upload the screenshot
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshot-${{ matrix.target }}
+          path: screenshot.png
