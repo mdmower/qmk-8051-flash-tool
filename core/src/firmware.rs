@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::host::UsbId;
 use crate::image::{Format, ImageError, Kind, ch555, hex, sh68f90a, usb_ids_in};
-use crate::keyboard::{KEYBOARDS, Keyboard, Mcu};
+use crate::keyboard::{KEYBOARDS, Keyboard, Mcu, any_of};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Image {
@@ -105,6 +105,18 @@ impl Firmware {
             image,
             ..self.clone()
         }
+    }
+}
+
+/// For example, "QMK firmware for the Redragon K580RGB Vata".
+impl fmt::Display for Firmware {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match (self.is_qmk(), self.kind()) {
+            (true, Kind::Firmware) => "QMK firmware",
+            (true, Kind::Backup) => "a QMK firmware backup",
+            (false, _) => "a stock firmware backup",
+        };
+        write!(f, "{what} for the {}", any_of(&self.keyboards))
     }
 }
 

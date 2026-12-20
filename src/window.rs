@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Draws the window.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+
+use eframe::egui::text::CCursorRange;
+use eframe::egui::text_edit::{TextEditOutput, TextEditState};
+use eframe::egui::{
+    self, Align, Button, CentralPanel, ComboBox, Frame, Id, Label, Layout, Modal, Panel,
+    ProgressBar, RichText, ScrollArea, TextEdit, Ui, Vec2, ViewportCommand, vec2,
+};
+use flash_core::{Cause, Connected, Running};
+use rfd::FileDialog;
+
+use crate::job::{Action, Settings, Stop};
+use crate::state::{Closing, Run, State};
+
+pub const SIZE: Vec2 = vec2(620.0, 440.0);
+const DETAILS_HEIGHT: f32 = 200.0;
+const LABEL_WIDTH: f32 = 76.0;
+const BUTTON_WIDTH: f32 = 96.0;
+const FLASH_BUTTON_WIDTH: f32 = 170.0;
+
+pub struct Window {
+    pub state: State,
+    dialog: Option<Receiver<Option<Choice>>>,
+    shows_details: bool,
+    asks_to_close: bool,
+    closes_anyway: bool,
+}
+
+/// User's choice from a file dialog.
+pub enum Choice {
+    Firmware(PathBuf),
+    Settings(PathBuf),
+    Folder(PathBuf),
+    Log(PathBuf),
+    ViaDefinition(PathBuf),
+}
+
+impl eframe::App for Window {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.state.update();
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.close_requested(ctx);
+        }
+        match self.dialog.as_ref().map(Receiver::try_recv) {
+            Some(Ok(choice)) => {
+                self.dialog = None;
+                if let Some(choice) = choice {
+                    self.choose(choice);
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.dialog = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let is_idle = self.dialog.is_none() && !self.state.is_running();
+        if self.shows_details {
+            Panel::bottom("details")
+                .exact_size(DETAILS_HEIGHT)
+                .show_separator_line(false)
+                .frame(Frame::central_panel(ui.style()))
+                .show(ui, |ui| self.details(ui, frame));
+        }
+        Panel::bottom("buttons")
+            .show_separator_line(false)
+            .frame(Frame::central_panel(ui.style()))
+            .show(ui, |ui| self.buttons(ui, is_idle));
+        CentralPanel::default().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.add_enabled_ui(is_idle, |ui| {
+                self.keyboard(ui);
+                self.firmware(ui, frame);
+                self.settings(ui, frame);
+                self.folder(ui, frame);
+            });
+            ui.separator();
+            if let Some(run) = self.state.run() {
+                show_run(ui, run);
+            }
+        });
+        self.questions(ui.ctx());
+    }
+}
+
+impl Window {
+    pub fn new(state: State) -> Self {
+        Self {
+            state,
+            dialog: None,
+            shows_details: false,
+            asks_to_close: false,
+            closes_anyway: false,
+        }
+    }
+
+    pub fn choose(&mut self, choice: Choice) {
+        match choice {
+            Choice::Firmware(path) => self.state.open(&path),
+            Choice::Settings(path) => self.state.select_settings(Settings::File(path)),
+            Choice::Folder(path) => self.state.folder = path,
+            Choice::Log(path) => self.state.save_log(&path),
+            Choice::ViaDefinition(path) => self.state.save_via_definition(&path),
+        }
+    }
+
+    /// Opens a file dialog on a background thread so it doesn't block the UI.
+    fn ask(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        ask: impl FnOnce(FileDialog) -> Option<Choice> + Send + 'static,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        let dialog = FileDialog::new().set_parent(frame);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(ask(dialog));
+            ctx.request_repaint();
+        });
+        self.dialog = Some(receiver);
+    }
+
+    fn keyboard(&mut self, ui: &mut Ui) {
+        row(ui, "Keyboard", |ui, label| {
+            let Some(keyboard) = self.state.keyboard().cloned() else {
+                if self.state.keyboards().is_empty() {
+                    let help = Cause::NoKeyboard.help().unwrap_or_default();
+                    ui.label(format!("{}.", Cause::NoKeyboard));
+                    ui.label(RichText::new(help).weak());
+                } else {
+                    ui.label("Multiple keyboards found. Unplug all but the one you want to use.");
+                }
+                return;
+            };
+            let selected = self
+                .state
+                .model()
+                .map_or("Select your keyboard", |model| model.name);
+            let is_known = keyboard.keyboards.len() == 1;
+            let blocker = self.state.back_up_blocker();
+            let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                let back_up = ui.add_enabled_ui(blocker.is_none(), |ui| {
+                    ui.add_sized([BUTTON_WIDTH, size.y], Button::new("Back up"))
+                });
+                if back_up.inner.clicked() {
+                    self.state.back_up();
+                }
+                if let Some(reason) = blocker {
+                    back_up.inner.on_disabled_hover_text(reason);
+                }
+                ui.add_enabled_ui(!is_known, |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ComboBox::from_id_salt("keyboard")
+                            .width(ui.available_width())
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for model in &keyboard.keyboards {
+                                    let is_selected = self.state.model() == Some(model);
+                                    if ui.selectable_label(is_selected, model.name).clicked() {
+                                        self.state.select_model(model);
+                                    }
+                                }
+                            })
+                            .response
+                            .labelled_by(label);
+                    });
+                });
+            });
+            let status = if keyboard.running.is_bootloader() {
+                keyboard.running.to_string()
+            } else {
+                format!("running {}", keyboard.running)
+            };
+            let status = format!("Connected, {status} ({})", keyboard.device.id);
+            ui.label(RichText::new(status).weak());
+        });
+    }
+
+    fn firmware(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        row(ui, "Firmware", |ui, label| {
+            let name = self.state.file().map_or("", |file| file.name.as_str());
+            if field_with_button(ui, name, "Open...") {
+                self.ask(ui.ctx(), frame, |dialog| {
+                    dialog
+                        .set_title("Open firmware")
+                        .add_filter("Firmware", &["zip", "bin", "hex"])
+                        .pick_file()
+                        .map(Choice::Firmware)
+                });
+            }
+            let Some(file) = self.state.file() else {
+                return;
+            };
+            if let Err(error) = &file.contents {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                return;
+            }
+            let mut selected = None;
+            if let Some((release, index)) = file.release() {
+                let definition = self.state.via_definition();
+                let saves_definition = with_button(
+                    ui,
+                    definition.map(|_| ("Save VIA definition...", FLASH_BUTTON_WIDTH)),
+                    |ui| {
+                        ComboBox::from_id_salt("keymap")
+                            .width(ui.available_width())
+                            .selected_text(&release.keymaps[index].name)
+                            .show_ui(ui, |ui| {
+                                for (other, keymap) in release.keymaps.iter().enumerate() {
+                                    let name = ui.selectable_label(other == index, &keymap.name);
+                                    if name.clicked() {
+                                        selected = Some(other);
+                                    }
+                                }
+                            })
+                            .response
+                            .labelled_by(label);
+                    },
+                );
+                if let Some(definition) = definition.filter(|_| saves_definition) {
+                    let name = definition.file_name.clone();
+                    let folder = self.state.folder.clone();
+                    self.ask(ui.ctx(), frame, |dialog| {
+                        dialog
+                            .set_title("Save VIA definition")
+                            .set_directory(folder)
+                            .set_file_name(name)
+                            .save_file()
+                            .map(Choice::ViaDefinition)
+                    });
+                }
+            }
+            if let Some(index) = selected {
+                self.state.select_keymap(index);
+            }
+            if let Some(firmware) = self.state.firmware() {
+                let is_for_one_model = firmware.keyboards().len() == 1;
+                if !self.state.firmware_matches() {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("This is {firmware}."));
+                } else if is_for_one_model {
+                    ui.label(RichText::new(format!("This is {firmware}.")).weak());
+                } else {
+                    ui.label(RichText::new("This is a stock firmware backup.").weak());
+                }
+            }
+        });
+    }
+
+    fn settings(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        if !self.state.offers_settings() {
+            return;
+        }
+        row(ui, "Settings", |ui, label| {
+            let current = self.state.settings();
+            let keep = "Keep current settings";
+            let reset = "Reset to defaults";
+            let text = match &current {
+                Settings::Keep => keep.to_owned(),
+                Settings::Reset => reset.to_owned(),
+                Settings::File(path) => {
+                    let name = path.file_name().unwrap_or_default();
+                    format!("Load {}", name.display())
+                }
+            };
+            let can_keep = self.state.can_keep_settings();
+            let mut opens_file = false;
+            ComboBox::from_id_salt("settings")
+                .width(ui.available_width())
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    let mut option = |text, settings: Settings| {
+                        if ui.selectable_label(current == settings, text).clicked() {
+                            self.state.select_settings(settings);
+                        }
+                    };
+                    if can_keep {
+                        option(keep, Settings::Keep);
+                    }
+                    option(reset, Settings::Reset);
+                    let is_file = matches!(current, Settings::File(_));
+                    opens_file = ui
+                        .selectable_label(is_file, "Load from a file...")
+                        .clicked();
+                })
+                .response
+                .labelled_by(label);
+            if opens_file {
+                let folder = self.state.folder.clone();
+                self.ask(ui.ctx(), frame, |dialog| {
+                    dialog
+                        .set_title("Open saved settings")
+                        .set_directory(folder)
+                        .add_filter("Saved settings", &["bin"])
+                        .pick_file()
+                        .map(Choice::Settings)
+                });
+            }
+            if let Some(error) = self.state.settings_error() {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+    }
+
+    fn folder(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        row(ui, "Save to", |ui, _| {
+            let folder = self.state.folder.display().to_string();
+            if field_with_button(ui, &folder, "Change...") {
+                self.ask(ui.ctx(), frame, |dialog| {
+                    dialog
+                        .set_title("Choose where to save backups and settings")
+                        .set_directory(folder)
+                        .pick_folder()
+                        .map(Choice::Folder)
+                });
+            }
+            let is_stock = |keyboard: &Connected| keyboard.running == Running::Stock;
+            if self.state.keyboard().is_some_and(is_stock) {
+                ui.checkbox(
+                    &mut self.state.backs_up,
+                    "Back up stock firmware before flashing",
+                );
+            }
+        });
+    }
+
+    fn buttons(&mut self, ui: &mut Ui, is_idle: bool) {
+        let is_running = self.state.is_running();
+        let flash_blocker = self.state.flash_blocker();
+        if !is_running {
+            ui.label(RichText::new(flash_blocker.as_deref().unwrap_or_default()).weak());
+        }
+        ui.horizontal(|ui| {
+            let details = Button::new("Details").selected(self.shows_details);
+            if ui.add_sized(button_size(ui), details).clicked() {
+                self.toggle_details(ui.ctx());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if is_running {
+                    let can_cancel = self.state.run().is_some_and(Run::can_cancel);
+                    let cancel = ui.add_enabled_ui(can_cancel, |ui| {
+                        ui.add_sized(button_size(ui), Button::new("Cancel"))
+                    });
+                    if cancel.inner.clicked() {
+                        self.state.cancel();
+                    }
+                    return;
+                }
+                let flash = Button::new(RichText::new(self.flash_label()).strong())
+                    .min_size(vec2(FLASH_BUTTON_WIDTH, button_size(ui).y));
+                if ui
+                    .add_enabled(is_idle && flash_blocker.is_none(), flash)
+                    .clicked()
+                {
+                    self.state.flash();
+                }
+            });
+        });
+    }
+
+    fn flash_label(&self) -> &'static str {
+        self.state.action().map_or("Flash", Action::label)
+    }
+
+    fn toggle_details(&mut self, ctx: &egui::Context) {
+        self.shows_details = !self.shows_details;
+        let size = ctx.content_rect().size();
+        let height = if self.shows_details {
+            size.y + DETAILS_HEIGHT
+        } else {
+            size.y - DETAILS_HEIGHT
+        };
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(size.x, height)));
+    }
+
+    fn details(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let can_save = self.dialog.is_none() && !self.state.is_running();
+        let saves_log = ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            let size = vec2(FLASH_BUTTON_WIDTH, button_size(ui).y);
+            let save = ui.add_enabled_ui(can_save, |ui| {
+                ui.add_sized(size, Button::new("Save USB log..."))
+            });
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                Frame::canvas(ui.style()).inner_margin(6).show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| log(ui, &self.state.details.join("\n")));
+                });
+            });
+            save.inner.clicked()
+        });
+        if saves_log.inner {
+            let date = chrono::Local::now().format("%Y-%m-%d");
+            let name = format!("{}_{date}.log", env!("CARGO_PKG_NAME"));
+            let folder = self.state.folder.clone();
+            self.ask(ui.ctx(), frame, |dialog| {
+                dialog
+                    .set_title("Save USB log")
+                    .set_directory(folder)
+                    .set_file_name(name)
+                    .save_file()
+                    .map(Choice::Log)
+            });
+        }
+    }
+
+    fn close_requested(&mut self, ctx: &egui::Context) {
+        let can_close = match self.closing() {
+            Closing::Allowed => true,
+            Closing::AsksFirst => self.closes_anyway,
+            Closing::Blocked => false,
+        };
+        if !can_close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.asks_to_close = true;
+        }
+    }
+
+    fn closing(&self) -> Closing {
+        self.state.run().map(Run::closing).unwrap_or_default()
+    }
+
+    fn questions(&mut self, ctx: &egui::Context) {
+        let warnings = self.state.run().and_then(|run| run.question.clone());
+        if let Some(warnings) = warnings {
+            let title = format!("{}?", self.flash_label());
+            if let Some(answer) = question(ctx, &title, &warnings, "Continue", "Cancel") {
+                self.state.answer(answer);
+            }
+        } else if self.asks_to_close {
+            match self.closing() {
+                Closing::Allowed => self.asks_to_close = false,
+                Closing::AsksFirst => {
+                    let text = "The keyboard won't work until it's flashed.".to_owned();
+                    match question(ctx, "Close the app?", &[text], "Close anyway", "Keep open") {
+                        Some(true) => {
+                            self.closes_anyway = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        Some(false) => self.asks_to_close = false,
+                        None => {}
+                    }
+                }
+                Closing::Blocked => {
+                    let text = "The keyboard's flash memory is in use. Wait for this step to finish \
+                                before closing the window.";
+                    if notice(ctx, "Can't close yet", text) {
+                        self.asks_to_close = false;
+                    }
+                }
+            }
+        } else if let Some(error) = &self.state.error
+            && notice(ctx, "Couldn't save file", error)
+        {
+            self.state.error = None;
+        }
+    }
+}
+
+fn button_size(ui: &Ui) -> Vec2 {
+    vec2(BUTTON_WIDTH, ui.spacing().interact_size.y + 6.0)
+}
+
+/// Draws a label on the left and `contents` to its right, passing the label's ID.
+fn row(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui, Id)) {
+    ui.horizontal_top(|ui| {
+        let height = button_size(ui).y;
+        let label = ui.allocate_ui_with_layout(
+            vec2(LABEL_WIDTH, height),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_size(vec2(LABEL_WIDTH, height));
+                ui.label(label).id
+            },
+        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().interact_size.y = height;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            contents(ui, label.inner);
+        });
+    });
+}
+
+/// Draws contents with an optional button to the right. Returns whether the button was clicked.
+fn with_button(ui: &mut Ui, button: Option<(&str, f32)>, contents: impl FnOnce(&mut Ui)) -> bool {
+    let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        let clicked = button.is_some_and(|(text, width)| {
+            ui.add_sized([width, size.y], Button::new(text)).clicked()
+        });
+        ui.with_layout(Layout::left_to_right(Align::Center), contents);
+        clicked
+    })
+    .inner
+}
+
+fn field_with_button(ui: &mut Ui, text: &str, button: &str) -> bool {
+    with_button(ui, Some((button, BUTTON_WIDTH)), |ui| {
+        let height = ui.spacing().interact_size.y;
+        let visuals = &ui.visuals().widgets.noninteractive;
+        Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(visuals.bg_stroke)
+            .corner_radius(visuals.corner_radius)
+            .inner_margin(egui::Margin::symmetric(6, 0))
+            .show(ui, |ui| {
+                ui.set_min_size(vec2(ui.available_width(), height - 2.0));
+                ui.add(Label::new(text).truncate());
+            });
+    })
+}
+
+fn show_run(ui: &mut Ui, run: &Run) {
+    ui.visuals_mut().indent_has_left_vline = false;
+    for (index, stage) in run.stages.iter().enumerate() {
+        let is_current = index == run.stage;
+        ui.horizontal(|ui| {
+            let text = RichText::new(format!("{}. {}", index + 1, stage.label()));
+            ui.label(if index > run.stage { text.weak() } else { text });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if index < run.stage {
+                    ui.label("Done");
+                } else if is_current && run.is_canceling {
+                    ui.label("Canceling");
+                } else if is_current && run.result.is_none() {
+                    ui.label(match run.progress {
+                        Some(progress) => format!("{}: {:.0}%", run.step, progress * 100.0),
+                        None => run.step.to_owned(),
+                    });
+                }
+            });
+        });
+        for (_, path) in run.saved.iter().filter(|(stage, _)| *stage == index) {
+            ui.indent(path, |ui| {
+                ui.label(RichText::new(format!("Saved to {}", path.display())).weak());
+            });
+        }
+    }
+    match &run.result {
+        None => {
+            if let Some(prompt) = &run.prompt {
+                ui.label(RichText::new(prompt).heading());
+            } else if let Some(progress) = run.progress {
+                ui.add(ProgressBar::new(progress));
+            } else if run.question.is_none() {
+                ui.spinner();
+            }
+        }
+        Some(Ok(())) => {}
+        Some(Err(Stop::Canceled)) => {
+            ui.label("Canceled");
+        }
+        Some(Err(Stop::Failed(failure))) => {
+            ui.colored_label(ui.visuals().error_fg_color, &failure.message);
+            for help in &failure.help {
+                label_with_link(ui, help);
+            }
+        }
+    }
+}
+
+/// Draws read-only text with a context menu for copying.
+fn log(ui: &mut Ui, mut text: &str) {
+    let id = Id::unique("log");
+    let selection = TextEditState::load(ui.ctx(), id).and_then(|state| state.cursor.char_range());
+    let TextEditOutput {
+        response,
+        mut state,
+        ..
+    } = TextEdit::multiline(&mut text)
+        .id(id)
+        .frame(Frame::NONE)
+        .text_color(ui.visuals().text_color())
+        .desired_width(f32::INFINITY)
+        .min_size(ui.available_size())
+        .show(ui);
+    // egui moves the text cursor on any mouse button, which would clear the selection.
+    if ui.input(|input| input.pointer.secondary_down() || input.pointer.secondary_pressed()) {
+        state.cursor.set_char_range(selection);
+        state.clone().store(ui.ctx(), id);
+    }
+    response.context_menu(|ui| {
+        // The selection is only visible while the text has focus.
+        ui.memory_mut(|memory| memory.request_focus(id));
+        if ui.button("Select All").clicked() {
+            let all = CCursorRange::select_all_str(text);
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), id);
+        }
+        let selected = selection.map_or("", |range| range.slice_str(text));
+        let copy = ui.add_enabled(!selected.is_empty(), Button::new("Copy"));
+        if copy.clicked() {
+            ui.copy_text(selected.to_owned());
+        }
+    });
+}
+
+/// Draws text that may end with a URL.
+fn label_with_link(ui: &mut Ui, text: &str) {
+    match text.find("https://") {
+        Some(start) => {
+            ui.label(&text[..start]);
+            ui.hyperlink(&text[start..]);
+        }
+        None => {
+            ui.label(text);
+        }
+    }
+}
+
+/// Shows a modal prompt. Returns `None` until the user answers.
+fn question(
+    ctx: &egui::Context,
+    title: &str,
+    text: &[String],
+    yes: &str,
+    no: &str,
+) -> Option<bool> {
+    modal(ctx, title, text, |ui| {
+        let no = ui.add_sized(button_size(ui), Button::new(no)).clicked();
+        let yes = ui.add_sized(button_size(ui), Button::new(yes)).clicked();
+        (yes || no).then_some(yes)
+    })
+}
+
+/// Shows a modal notice. Returns whether the user dismissed it.
+fn notice(ctx: &egui::Context, title: &str, text: &str) -> bool {
+    modal(ctx, title, &[text], |ui| {
+        ui.add_sized(button_size(ui), Button::new("OK")).clicked()
+    })
+}
+
+/// Draws a modal with `buttons` laid out from right to left.
+fn modal<T>(
+    ctx: &egui::Context,
+    title: &str,
+    text: &[impl AsRef<str>],
+    buttons: impl FnOnce(&mut Ui) -> T,
+) -> T {
+    let frame = Frame::popup(&ctx.global_style()).inner_margin(20);
+    Modal::new(Id::unique("modal"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(SIZE.x * 0.7);
+            ui.spacing_mut().item_spacing.y = 12.0;
+            ui.heading(title);
+            for text in text {
+                ui.label(text.as_ref());
+            }
+            ui.add_space(4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), buttons)
+                .inner
+        })
+        .inner
+}

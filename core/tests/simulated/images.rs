@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::io::{Cursor, Write};
+
 use flash_core::image::ch555;
 use flash_core::image::sh68f90a::{self, FIRMWARE_SIZE, MARKER};
+use flash_core::protocol::evision::STEPPING_STONE;
 use flash_core::{KEYBOARDS, Keyboard, UsbId};
 
 use super::sim::sh68f90a::Sh68f90a;
@@ -125,6 +128,27 @@ pub fn intel_hex(data: &[u8]) -> Vec<u8> {
     }
     text += ":00000001FF\n";
     text.into_bytes()
+}
+
+pub fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, contents) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(contents).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Returns a zip matching the layout of a K580 release.
+pub fn k580_release(default: &[u8], via: &[u8]) -> Vec<u8> {
+    zip(&[
+        ("redragon_k580_via.bin", via),
+        ("redragon_k580_default.bin", default),
+        ("redragon_k580_via.json", b"{}"),
+        ("util/evision_wch_stone.bin", STEPPING_STONE),
+        ("util/wch_isp.py", b"#!/usr/bin/env python3"),
+    ])
 }
 
 /// Checksum of the settings data, verified by QMK on load.

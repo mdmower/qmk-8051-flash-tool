@@ -9,7 +9,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 md-5 = "0.11"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 sha2 = "0.11"

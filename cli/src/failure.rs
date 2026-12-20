@@ -3,17 +3,11 @@
 //! User-facing errors and suggested next steps.
 
 use std::fmt;
-use std::io;
 use std::path::Path;
 
-use flash_core::firmware::FirmwareError;
+use flash_core::files::FileError;
 use flash_core::settings::SettingsError;
-use flash_core::{Cause, Error, KeyboardState};
-
-const UDEV_HELP: &str = "Install the udev rules so you can access the keyboard: \
-    https://github.com/mdmower/qmk-8051#prerequisites";
-const WINUSB_HELP: &str = "Install the driver with Zadig: \
-    https://github.com/mdmower/qmk-8051/blob/mcs51/docs/wch_isp_bootloader.md";
+use flash_core::{Cause, Error};
 
 #[derive(Debug)]
 pub struct Failure {
@@ -36,77 +30,42 @@ impl Failure {
     /// Describes a failure to copy settings into the firmware. `option` is the command-line
     /// option that requested it.
     pub fn settings(path: &Path, error: &SettingsError, option: &str) -> Self {
-        let failure = Self::file(path, error);
-        match error {
-            SettingsError::Incompatible => failure.with_help(format!(
+        let mut failure = Self::file(path, error);
+        if *error == SettingsError::Incompatible {
+            failure.help.push(format!(
                 "Nothing was written to the keyboard. To flash anyway without these settings, run \
                  the command again without {option}."
-            )),
-            _ => failure,
+            ));
         }
-    }
-
-    fn with_help(mut self, help: impl Into<String>) -> Self {
-        self.help.push(help.into());
-        self
+        failure
     }
 
     /// Describes a failed flash. `retry` is the command to try again.
     pub fn flash(error: &Error, retry: &str) -> Self {
-        let failure = Self::from(&error.cause);
-        match error.keyboard {
-            KeyboardState::Unchanged => failure.with_help(
-                "Nothing was written. If the keyboard isn't working, unplug it and plug it back in.",
-            ),
-            KeyboardState::NeedsFlash => failure.with_help(format!(
-                "The keyboard won't work until it's flashed. To try again, run:\n  {retry}"
-            )),
-            KeyboardState::FirstPageIncomplete => failure.with_help(format!(
-                "Don't unplug the keyboard, or it might not start again. To try again, run:\n  {retry}"
-            )),
-            KeyboardState::Written => failure.with_help(
-                "The firmware was written, but the keyboard didn't restart. Unplug it and plug it \
-                 back in.",
-            ),
-        }
-    }
-}
-
-impl From<&Cause> for Failure {
-    fn from(cause: &Cause) -> Self {
-        let failure = Self::new(cause.to_string());
-        match cause {
-            Cause::NoKeyboard => {
-                failure.with_help("If the keyboard has a wireless mode switch, set it to OFF.")
-            }
-            Cause::InBootloader => {
-                failure.with_help("Unplug the keyboard, plug it back in, and try again.")
-            }
-            Cause::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                failure.with_help(UDEV_HELP)
-            }
-            Cause::Usb(error) if cfg!(windows) && error.kind() == io::ErrorKind::Unsupported => {
-                failure.with_help(WINUSB_HELP)
-            }
-            _ => failure,
+        Self {
+            message: error.to_string(),
+            help: error.help(&format!("run:\n  {retry}")),
         }
     }
 }
 
 impl From<Cause> for Failure {
     fn from(cause: Cause) -> Self {
-        Self::from(&cause)
+        Self {
+            message: cause.to_string(),
+            help: cause.help().map(str::to_owned).into_iter().collect(),
+        }
     }
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
-        Self::from(&error.cause)
+        error.cause.into()
     }
 }
 
-impl From<FirmwareError> for Failure {
-    fn from(error: FirmwareError) -> Self {
+impl From<FileError> for Failure {
+    fn from(error: FileError) -> Self {
         Self::new(error.to_string())
     }
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::{SLOT_LAYOUT, SLOT_MAGIC, SettingsError, store_sum};
 use crate::error::{Cause, Error, KeyboardState};
-use crate::host::{HidChannel, HidDevice, Host, UsbId, find_only};
+use crate::host::{HidChannel, HidDevice, Host, UsbDevice, UsbId, find_only};
 use crate::image::ch555::{CODE_SIZE, Image, PAGE};
 use crate::keyboard::{KEYBOARDS, Mcu};
 
@@ -75,6 +75,14 @@ impl Settings {
     }
 }
 
+/// Returns whether the keymap on `device` supports the commands to read its settings.
+pub fn can_read(host: &mut dyn Host, device: &UsbDevice) -> bool {
+    host.open_hid(device, HidChannel::Raw)
+        .map_err(Cause::Usb)
+        .and_then(|mut hid| store_info(host, hid.as_mut()))
+        .is_ok()
+}
+
 pub fn read(host: &mut dyn Host) -> Result<Settings, Error> {
     read_settings(host).map_err(|cause| cause.with(KeyboardState::Unchanged))
 }
@@ -87,27 +95,42 @@ fn read_settings(host: &mut dyn Host) -> Result<Settings, Cause> {
         .collect();
     let device = find_only(host, &ids)?;
     let mut hid = host.open_hid(&device, HidChannel::Raw)?;
-    let info = command(host, hid.as_mut(), &[STORE_INFO])?;
+    let store = store_info(host, hid.as_mut())?;
+    let eeprom = read_eeprom(host, hid.as_mut(), store.size)?;
+    if read_eeprom(host, hid.as_mut(), store.size)? != eeprom {
+        return Err(Cause::ReadsDiffer);
+    }
+    Ok(Settings {
+        usb_id: device.id,
+        store_address: store.address,
+        layout: store.layout,
+        eeprom,
+    })
+}
+
+struct StoreInfo {
+    size: usize,
+    address: usize,
+    layout: u16,
+}
+
+fn store_info(host: &mut dyn Host, hid: &mut dyn HidDevice) -> Result<StoreInfo, Cause> {
+    let info = command(host, hid, &[STORE_INFO])?;
     if info[0] == REFUSED {
         return Err(Cause::NoStoreCommands);
     }
     let le16 = |at: usize| u16::from_le_bytes([info[at], info[at + 1]]);
     let size = usize::from(le16(2));
-    let store_address = usize::from(le16(4));
-    if info[1] != 1 || !is_store(size, store_address) {
+    let address = usize::from(le16(4));
+    if info[1] != 1 || !is_store(size, address) {
         return Err(Cause::UnexpectedReply(format!(
-            "settings store of {size} bytes at 0x{store_address:04X}"
+            "settings store of {size} bytes at 0x{address:04X}"
         )));
     }
-    let eeprom = read_eeprom(host, hid.as_mut(), size)?;
-    if read_eeprom(host, hid.as_mut(), size)? != eeprom {
-        return Err(Cause::ReadsDiffer);
-    }
-    Ok(Settings {
-        usb_id: device.id,
-        store_address,
+    Ok(StoreInfo {
+        size,
+        address,
         layout: le16(6),
-        eeprom,
     })
 }
 

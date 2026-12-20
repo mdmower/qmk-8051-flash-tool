@@ -35,7 +35,7 @@ jobs:
           rustc -vV
 
       - name: Test
-        run: cargo test -p flash-core -p flash-device -p qmk-8051-flash-cli --locked
+        run: cargo test --workspace --locked
 
       - name: Build
         run: cargo build --workspace --release --locked

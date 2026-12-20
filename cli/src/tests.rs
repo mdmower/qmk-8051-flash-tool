@@ -14,8 +14,8 @@ use crate::commands::{self, FlashOptions};
 use crate::failure::Failure;
 use crate::screen::Ui;
 use images::{
-    SettingsRecord, ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, intel_hex, keyboard,
-    put_settings_slot, sh68f90a_firmware, sh68f90a_running,
+    SettingsRecord, ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, intel_hex,
+    k580_release, keyboard, put_settings_slot, sh68f90a_firmware, sh68f90a_running,
 };
 use sim::ch555::Store;
 use sim::{Chip, Fault, World};
@@ -107,6 +107,7 @@ impl Setup {
     fn options(&self, image: &[u8]) -> FlashOptions {
         FlashOptions {
             file: self.file("image.bin", image),
+            keymap: None,
             keep_settings: false,
             settings: None,
             no_backup: false,
@@ -218,6 +219,29 @@ fn installs_without_a_backup_if_told_to() {
     assert!(setup.saved("k580_stock_").is_empty());
     assert!(setup.ui.questions.is_empty());
     assert_eq!(setup.world.usb_id(), Some(id("k580")));
+}
+
+#[test]
+fn installs_a_keymap_from_a_release_zip() {
+    let default = ch555_qmk(id("k580"), 0x2000);
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    let options = setup.options(&k580_release(&default, &k580_image()));
+    for keymap in [None, Some("macro")] {
+        let options = FlashOptions {
+            keymap: keymap.map(str::to_owned),
+            ..setup.options(&k580_release(&default, &k580_image()))
+        };
+        let failure = setup.flash(&options).unwrap_err();
+        assert!(failure.help[0].ends_with("--keymap: default, via"));
+    }
+    assert_eq!(setup.world.flash(), ch555_stock());
+
+    let options = FlashOptions {
+        keymap: Some("via".to_owned()),
+        ..options
+    };
+    setup.flash(&options).unwrap();
+    assert!(setup.world.flash().starts_with(&k580_image()));
 }
 
 #[test]
@@ -429,10 +453,13 @@ fn describes_files() {
         ("a.bin", k580_image()),
         ("b.hex", hex),
         ("c.bin", ch555_stock()),
+        ("d.zip", k580_release(&k580_image(), &k580_image())),
     ] {
         commands::check(&setup.file(name, &data), &mut ui).unwrap();
     }
-    assert!(ui.lines[0].starts_with("a.bin is QMK firmware for Redragon K580RGB"));
-    assert!(ui.lines[1].starts_with("b.hex is QMK firmware for Redragon K668"));
-    assert!(ui.lines[2].starts_with("c.bin is a stock firmware backup for Redragon K551RGB-1"));
+    assert!(ui.lines[0].starts_with("a.bin is QMK firmware for the Redragon K580RGB"));
+    assert!(ui.lines[1].starts_with("b.hex is QMK firmware for the Redragon K668"));
+    assert!(ui.lines[2].starts_with("c.bin is a stock firmware backup for the Redragon K551RGB-1"));
+    assert!(ui.lines[3].starts_with("d.zip is QMK firmware for the Redragon K580RGB"));
+    assert_eq!(ui.lines[4], "Keymaps: default, via");
 }

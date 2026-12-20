@@ -25,12 +25,20 @@ const OPEN_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct UsbHost {
     start: Instant,
+    open_timeout: Duration,
 }
 
 impl UsbHost {
     pub fn new() -> Self {
+        Self::with_open_timeout(OPEN_TIMEOUT)
+    }
+
+    /// Creates an instance with a custom open timeout. Use this for keyboards that have been
+    /// connected for a while, where an open error is likely permanent.
+    pub fn with_open_timeout(open_timeout: Duration) -> Self {
         Self {
             start: Instant::now(),
+            open_timeout,
         }
     }
 }
@@ -51,11 +59,11 @@ impl Host for UsbHost {
         device: &UsbDevice,
         channel: HidChannel,
     ) -> io::Result<Box<dyn HidDevice>> {
-        retry(|| os::open_hid(device, channel))
+        retry(self.open_timeout, || os::open_hid(device, channel))
     }
 
     fn open_bulk(&mut self, device: &UsbDevice) -> io::Result<Box<dyn BulkDevice>> {
-        retry(|| bulk::open(device))
+        retry(self.open_timeout, || bulk::open(device))
     }
 
     fn now(&self) -> Duration {
@@ -69,8 +77,8 @@ impl Host for UsbHost {
 
 /// Retries `open` until it succeeds or the timeout expires, returning the last error on
 /// failure.
-fn retry<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let deadline = Instant::now() + OPEN_TIMEOUT;
+fn retry<T>(timeout: Duration, mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + timeout;
     loop {
         match open() {
             Err(_) if Instant::now() < deadline => thread::sleep(OPEN_INTERVAL),

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use flash_core::image::ch555::Image;
-use flash_core::settings::{SettingsError, ch555};
-use flash_core::{Cause, UsbId};
+use flash_core::settings::{self, SettingsError, ch555};
+use flash_core::{Cause, UsbId, connected};
 
 use crate::images::{ch555_qmk, ch555_running, filler, keyboard, settings_sum};
 use crate::sim::World;
@@ -54,6 +54,16 @@ fn rejects_settings_that_change_between_reads() {
     world.ch555().store.as_mut().unwrap().changes = true;
     let error = ch555::read(&mut world.clone()).unwrap_err();
     assert!(matches!(error.cause, Cause::ReadsDiffer), "{error}");
+}
+
+#[test]
+fn knows_which_keymaps_can_back_up_settings() {
+    let with_commands = macro_world();
+    let without_commands = ch555_running(&ch555_qmk(id(), 0x3000), id(), false);
+    for (mut world, expected) in [(with_commands, true), (without_commands, false)] {
+        let keyboard = connected::find(&mut world).unwrap();
+        assert_eq!(settings::can_back_up(&mut world, &keyboard), expected);
+    }
 }
 
 #[test]

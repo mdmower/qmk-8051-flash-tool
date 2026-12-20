@@ -37,7 +37,7 @@ impl fmt::Display for Running {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connected {
     pub device: UsbDevice,
     pub running: Running,

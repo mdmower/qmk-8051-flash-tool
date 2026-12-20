@@ -144,13 +144,10 @@ impl Ui for Screen {
             Event::Detail(_) => ACTIVITY.load(Ordering::SeqCst),
         };
         ACTIVITY.store(activity, Ordering::SeqCst);
+        if let Some((step, progress)) = event.step() {
+            self.step(step, progress);
+        }
         match event {
-            Event::StartingBootloader => self.step("Starting the bootloader", None),
-            Event::Reading { done, total } => self.step("Reading", Some((done, total))),
-            Event::Erasing => self.step("Erasing", None),
-            Event::Writing { done, total } => self.step("Writing", Some((done, total))),
-            Event::Verifying { done, total } => self.step("Verifying", Some((done, total))),
-            Event::StartingFirmware => self.step("Starting the firmware", None),
             Event::Replug => {
                 self.note("waiting for a replug");
                 self.line("Unplug the keyboard and plug it back in.");
@@ -168,6 +165,7 @@ impl Ui for Screen {
                 self.line(&format!("{error}. Trying again ({attempts} left)."));
             }
             Event::Detail(detail) => self.note(&detail),
+            _ => {}
         }
     }
 

@@ -36,7 +36,7 @@ enum Command {
     List,
     /// Check a firmware file without a keyboard connected
     Check {
-        /// Firmware or backup file (.bin or .hex)
+        /// Release zip, firmware image, or backup (.zip, .bin, or .hex)
         file: PathBuf,
     },
     /// Save a copy of the keyboard's flash memory
@@ -58,8 +58,11 @@ enum Command {
 
 #[derive(Args)]
 struct FlashArgs {
-    /// Firmware or backup file (.bin or .hex)
+    /// Release zip, firmware image, or backup (.zip, .bin, or .hex)
     file: PathBuf,
+    /// Keymap to flash from a release zip
+    #[arg(long, value_name = "NAME")]
+    keymap: Option<String>,
     /// Keep the keyboard's QMK settings
     ///
     /// Supported on SH68F90A keyboards and the K580's `macro` keymap. A copy of the settings is
@@ -140,6 +143,7 @@ fn run(command: Command) -> Result<(), Failure> {
             let log = args.log.open()?;
             let options = FlashOptions {
                 file: args.file,
+                keymap: args.keymap,
                 keep_settings: args.keep_settings,
                 settings: args.settings,
                 no_backup: args.no_backup,

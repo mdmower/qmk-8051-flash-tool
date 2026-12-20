@@ -3,13 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use flash_core::image::{Kind, ch555};
+use flash_core::files::NewFile;
+use flash_core::image::ch555;
+use flash_core::keyboard::any_of;
 use flash_core::{
-    Connected, Firmware, Host, Keyboard, Mcu, Running, connected, operation, settings,
+    Connected, Firmware, FirmwareFile, Host, Mcu, Running, connected, operation, settings,
 };
 
 use crate::failure::Failure;
-use crate::files::{self, NewFile};
+use crate::files;
 use crate::screen::Ui;
 
 pub fn list(host: &mut dyn Host, ui: &mut dyn Ui) {
@@ -33,32 +35,20 @@ pub fn list(host: &mut dyn Host, ui: &mut dyn Ui) {
     }
 }
 
-/// Formats names as "A", "A or B", or "A, B, or C".
-fn any_of(keyboards: &[&Keyboard]) -> String {
-    let names: Vec<_> = keyboards.iter().map(|keyboard| keyboard.name).collect();
-    match names.as_slice() {
-        [] => String::new(),
-        [name] => (*name).to_owned(),
-        [first, second] => format!("{first} or {second}"),
-        [names @ .., last] => format!("{}, or {last}", names.join(", ")),
-    }
-}
-
 pub fn check(file: &Path, ui: &mut dyn Ui) -> Result<(), Failure> {
-    let firmware = files::read_firmware(file)?;
-    ui.line(&describe(file, &firmware));
+    match files::open(file)? {
+        FirmwareFile::Image(firmware) => ui.line(&describe(file, &firmware)),
+        FirmwareFile::Release(release) => {
+            ui.line(&describe(file, &release.keymaps[0].firmware));
+            ui.line(&format!("Keymaps: {}", files::keymap_names(&release)));
+        }
+    }
     Ok(())
 }
 
 fn describe(file: &Path, firmware: &Firmware) -> String {
-    let what = match (firmware.is_qmk(), firmware.kind()) {
-        (true, Kind::Firmware) => "QMK firmware",
-        (true, Kind::Backup) => "a QMK firmware backup",
-        (false, _) => "a stock firmware backup",
-    };
     let file = file.file_name().unwrap_or(file.as_os_str());
-    let names = any_of(firmware.keyboards());
-    format!("{} is {what} for {names}.", file.display())
+    format!("{} is {firmware}.", file.display())
 }
 
 pub fn back_up(host: &mut dyn Host, file: &Path, ui: &mut dyn Ui) -> Result<(), Failure> {
@@ -89,6 +79,7 @@ fn require_restart(restarted: bool) -> Result<(), Failure> {
 
 pub struct FlashOptions {
     pub file: PathBuf,
+    pub keymap: Option<String>,
     pub keep_settings: bool,
     pub settings: Option<PathBuf>,
     pub no_backup: bool,
@@ -98,7 +89,7 @@ pub struct FlashOptions {
 }
 
 pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Result<(), Failure> {
-    let mut firmware = files::read_firmware(&options.file)?;
+    let mut firmware = files::read_firmware(&options.file, options.keymap.as_deref())?;
     let keyboard = connected::find(host)?;
     operation::check_match(&firmware, &keyboard)?;
     let model = model(&firmware, &keyboard);
@@ -110,10 +101,9 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         }
         settings_file = Some(save_settings(host, model, options, ui)?);
     }
-    let mut via_resets_layout = false;
-    let mut resets_keyboard_data = false;
+    let mut notices = Vec::new();
     if let Some(path) = &settings_file {
-        let file = files::read(path)?;
+        let file = flash_core::files::read(path)?;
         let option = if options.keep_settings {
             "--keep-settings"
         } else {
@@ -121,31 +111,21 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         };
         firmware = settings::merge(&firmware, &file)
             .map_err(|error| Failure::settings(path, &error, option))?;
-        via_resets_layout = settings::via_resets_layout(&firmware, &file);
-        resets_keyboard_data = settings::resets_keyboard_data(&firmware);
+        notices = settings::notices(&firmware, &file);
     }
 
     if keyboard.running == Running::Stock && !options.no_backup {
         let file = NewFile::dated(&options.folder, &format!("{model}_stock"))?;
         let path = save_backup(host, file, ui)?;
         if keyboard.mcu == Mcu::Ch555 {
-            ch555::check_stock_backup(&files::read(&path)?)
+            ch555::check_stock_backup(&flash_core::files::read(&path)?)
                 .map_err(|error| Failure::file(&path, &error))?;
         }
     }
 
     ui.line(&describe(&options.file, &firmware));
-    if resets_keyboard_data {
-        ui.line(
-            "This firmware will reset your lighting and some other keyboard settings to their \
-             defaults because it stores them differently.",
-        );
-    }
-    if via_resets_layout {
-        ui.line(
-            "VIA will reset your key layout and macros because this firmware has a different build \
-             date. To keep them, export your layout in VIA first.",
-        );
+    for notice in notices {
+        ui.line(notice);
     }
     if !options.yes && !ui.confirm(&question(&firmware, &keyboard)) {
         ui.line("Canceled");
@@ -159,10 +139,7 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
     let result = operation::flash(host, &firmware, &mut |event| ui.event(event));
     ui.finish();
     result.map_err(|error| {
-        Failure::flash(
-            &error,
-            &retry_command(&options.file, settings_file.as_deref()),
-        )
+        Failure::flash(&error, &retry_command(options, settings_file.as_deref()))
     })?;
     ui.line("Done");
     Ok(())
@@ -214,8 +191,12 @@ fn wait_for_bootloader(host: &mut dyn Host) {
     }
 }
 
-fn retry_command(file: &Path, settings: Option<&Path>) -> String {
-    let mut command = format!("{} flash \"{}\"", env!("CARGO_PKG_NAME"), file.display());
+fn retry_command(options: &FlashOptions, settings: Option<&Path>) -> String {
+    let file = options.file.display();
+    let mut command = format!("{} flash \"{file}\"", env!("CARGO_PKG_NAME"));
+    if let Some(keymap) = &options.keymap {
+        command += &format!(" --keymap {keymap}");
+    }
     if let Some(settings) = settings {
         command += &format!(" --settings \"{}\"", settings.display());
     }

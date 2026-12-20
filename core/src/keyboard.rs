@@ -20,6 +20,8 @@ pub struct Keyboard {
     /// Whether the keyboard has a wireless mode switch. USB only works when the switch is set to
     /// OFF.
     pub has_mode_switch: bool,
+    /// Whether at least one keymap supports preserving settings across flashes.
+    pub keeps_settings: bool,
 }
 
 pub const CH555_STOCK_ID: UsbId = UsbId::new(0x320f, 0x5000);
@@ -32,6 +34,7 @@ const fn ch555(name: &'static str, target: &'static str, qmk_product: u16) -> Ke
         stock_id: CH555_STOCK_ID,
         qmk_id: UsbId::new(0x5244, qmk_product),
         has_mode_switch: false,
+        keeps_settings: false,
     }
 }
 
@@ -49,6 +52,7 @@ const fn sh68f90a(
         stock_id: UsbId::new(0x258a, stock_product),
         qmk_id: UsbId::new(0x5244, qmk_product),
         has_mode_switch,
+        keeps_settings: true,
     }
 }
 
@@ -56,7 +60,11 @@ pub static KEYBOARDS: [Keyboard; 11] = [
     ch555("Redragon K551RGB-1 Mitra", "k551", 0x0551),
     ch555("Redragon K552RGB-2 Kumara", "k552", 0x0552),
     ch555("Redragon K556RGB Devarajas", "k556", 0x0556),
-    ch555("Redragon K580RGB Vata", "k580", 0x0580),
+    Keyboard {
+        // Supported by the `macro` keymap.
+        keeps_settings: true,
+        ..ch555("Redragon K580RGB Vata", "k580", 0x0580)
+    },
     ch555("Redragon K582RGB Surara", "k582", 0x0582),
     ch555("Redragon K589RGB Shrapnel", "k589", 0x0589),
     sh68f90a("Redragon K668-RGB Trundle", "k668", 0x0049, 0x0668, false),
@@ -83,6 +91,17 @@ pub static KEYBOARDS: [Keyboard; 11] = [
         true,
     ),
 ];
+
+/// Formats keyboard names as "A", "A or B", or "A, B, or C".
+pub fn any_of(keyboards: &[&Keyboard]) -> String {
+    let names: Vec<_> = keyboards.iter().map(|keyboard| keyboard.name).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [name] => (*name).to_owned(),
+        [first, second] => format!("{first} or {second}"),
+        [names @ .., last] => format!("{}, or {last}", names.join(", ")),
+    }
+}
 
 /// Returns the stock and QMK firmware USB IDs for all keyboards with this MCU.
 pub fn firmware_ids(mcu: Mcu) -> Vec<UsbId> {

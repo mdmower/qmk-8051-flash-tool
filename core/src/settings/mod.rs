@@ -10,7 +10,7 @@ pub mod sh68f90a;
 
 use std::fmt;
 
-use crate::connected::{self, Running};
+use crate::connected::{self, Connected, Running};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::firmware::{Firmware, Image};
 use crate::host::Host;
@@ -30,6 +30,13 @@ pub struct SavedSettings {
     pub file: Vec<u8>,
     /// False if the keyboard needs a replug to start its firmware.
     pub restarted: bool,
+}
+
+/// Returns whether `back_up` supports the firmware on this keyboard.
+pub fn can_back_up(host: &mut dyn Host, keyboard: &Connected) -> bool {
+    keyboard.running == Running::Qmk
+        && keyboard.keyboards.iter().any(|model| model.keeps_settings)
+        && (keyboard.mcu == Mcu::Sh68f90a || ch555::can_read(host, &keyboard.device))
 }
 
 /// Reads settings from the connected keyboard. The saved file contains only the settings on
@@ -82,6 +89,24 @@ pub fn merge(firmware: &Firmware, file: &[u8]) -> Result<Firmware, SettingsError
         return Err(SettingsError::Incompatible);
     }
     Ok(firmware.with_image(image))
+}
+
+/// Describes which settings in `file` will be reset by the firmware returned from `merge`.
+pub fn notices(merged: &Firmware, file: &[u8]) -> Vec<&'static str> {
+    let mut notices = Vec::new();
+    if resets_keyboard_data(merged) {
+        notices.push(
+            "This firmware will reset your lighting and some other keyboard settings to their \
+             defaults because it stores them differently.",
+        );
+    }
+    if via_resets_layout(merged, file) {
+        notices.push(
+            "VIA will reset your key layout and macros because this firmware has a different build \
+             date. To keep them, export your layout in VIA first.",
+        );
+    }
+    notices
 }
 
 /// Returns whether firmware returned by `merge` will reset lighting and other

@@ -17,3 +17,4 @@ flash-device = { path = "../device" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }

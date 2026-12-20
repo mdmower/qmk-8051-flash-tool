@@ -3,11 +3,17 @@
 A desktop app and command-line tool for backing up keyboards and flashing
 [qmk-8051](https://github.com/mdmower/qmk-8051) firmware on Windows and Linux.
 
-**Not ready to use yet.** There are no releases, and the desktop app only opens a test window. In the meantime, follow
-the [qmk-8051 download instructions](https://github.com/mdmower/qmk-8051#download).
+**Not ready to use yet.** There are no releases, so follow the [qmk-8051 download
+instructions](https://github.com/mdmower/qmk-8051#download) in the meantime.
 
 This is an unofficial tool and isn't affiliated with or endorsed by QMK. For the official QMK flasher, see [QMK
 Toolbox](https://github.com/qmk/qmk_toolbox).
+
+## Desktop app
+
+Connect your keyboard and open a `qmk-8051` release zip, a firmware image, or a backup. The app can install or update
+QMK, or restore a backup of your stock firmware. It saves a backup before replacing the stock firmware, and keeps your
+settings during QMK updates if your keyboard supports it.
 
 ## Command line
 
@@ -20,7 +26,14 @@ Toolbox](https://github.com/qmk/qmk_toolbox).
 | `backup FILE` | Saves a copy of the keyboard's flash memory |
 | `flash FILE` | Installs, updates, or restores firmware |
 
-Run `qmk-8051-flash-cli flash --help` to see options like keeping your settings during an update.
+`FILE` can be a release zip, a firmware image, or a backup. When flashing from a release zip, pass `--keymap` to pick
+the keymap you want:
+
+```
+qmk-8051-flash-cli flash redragon_k580_0.35.2-mcs51.1.zip --keymap via
+```
+
+Run `qmk-8051-flash-cli flash --help` to see other options, such as keeping your settings during an update.
 
 ## License
 

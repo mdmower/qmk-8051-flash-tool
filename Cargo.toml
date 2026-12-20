@@ -19,15 +19,27 @@ repository.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "7"
+flash-core = { path = "core" }
+flash-device = { path = "device" }
+rfd = { version = "0.18", default-features = false, features = ["wayland", "xdg-portal"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["eframe"] }
+tempfile = "3.27.0"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 # eframe's "wayland" feature doesn't enable these winit features. "wayland-dlopen" avoids linking
 # directly to libwayland so the binary starts on systems without it. "wayland-csd-adwaita" draws
 # client-side title bars on Wayland desktops that don't provide them (like GNOME).
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu_no_default_features"] }
 wgpu = { version = "30", default-features = false, features = ["dx12", "parking_lot", "std", "wgsl"] }
 
 [profile.release]

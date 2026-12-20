@@ -38,6 +38,21 @@ pub enum Event {
     Detail(String),
 }
 
+impl Event {
+    /// Returns the step name and optional progress for this event, or `None` for non-step events.
+    pub fn step(&self) -> Option<(&'static str, Option<(usize, usize)>)> {
+        match *self {
+            Self::StartingBootloader => Some(("Starting the bootloader", None)),
+            Self::Reading { done, total } => Some(("Reading", Some((done, total)))),
+            Self::Erasing => Some(("Erasing", None)),
+            Self::Writing { done, total } => Some(("Writing", Some((done, total)))),
+            Self::Verifying { done, total } => Some(("Verifying", Some((done, total)))),
+            Self::StartingFirmware => Some(("Starting the firmware", None)),
+            Self::Replug | Self::Retrying { .. } | Self::Detail(_) => None,
+        }
+    }
+}
+
 /// How long to wait for a keyboard to appear on USB after restarting.
 pub const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(30);
 

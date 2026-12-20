@@ -5,6 +5,11 @@ use std::io;
 
 use crate::host::{UsbDevice, UsbId};
 
+const UDEV_HELP: &str = "Install the udev rules so you can access the keyboard: \
+    https://github.com/mdmower/qmk-8051#prerequisites";
+const WINUSB_HELP: &str = "Install the driver with Zadig: \
+    https://github.com/mdmower/qmk-8051/blob/mcs51/docs/wch_isp_bootloader.md";
+
 #[derive(Debug)]
 pub enum Cause {
     NoKeyboard,
@@ -32,6 +37,19 @@ impl Cause {
         Error {
             cause: self,
             keyboard,
+        }
+    }
+
+    /// Returns advice on how to resolve this error.
+    pub fn help(&self) -> Option<&'static str> {
+        match self {
+            Self::NoKeyboard => Some("If the keyboard has a wireless mode switch, set it to OFF."),
+            Self::InBootloader => Some("Unplug the keyboard, plug it back in, and try again."),
+            Self::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(UDEV_HELP),
+            Self::Usb(error) if cfg!(windows) && error.kind() == io::ErrorKind::Unsupported => {
+                Some(WINUSB_HELP)
+            }
+            _ => None,
         }
     }
 }
@@ -106,6 +124,29 @@ pub enum KeyboardState {
 pub struct Error {
     pub cause: Cause,
     pub keyboard: KeyboardState,
+}
+
+impl Error {
+    /// Returns recovery steps after a failed flash. `retry` completes the sentence "To try again,
+    /// ...".
+    pub fn help(&self, retry: &str) -> Vec<String> {
+        let state = match self.keyboard {
+            KeyboardState::Unchanged => "Nothing was written. If the keyboard isn't working, \
+                unplug it and plug it back in."
+                .to_owned(),
+            KeyboardState::NeedsFlash => {
+                format!("The keyboard won't work until it's flashed. To try again, {retry}")
+            }
+            KeyboardState::FirstPageIncomplete => format!(
+                "Don't unplug the keyboard, or it might not start again. To try again, {retry}"
+            ),
+            KeyboardState::Written => "The firmware was written, but the keyboard didn't restart. \
+                Unplug it and plug it back in."
+                .to_owned(),
+        };
+        let cause = self.cause.help().map(str::to_owned);
+        cause.into_iter().chain([state]).collect()
+    }
 }
 
 impl fmt::Display for Error {

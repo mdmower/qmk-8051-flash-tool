@@ -7,6 +7,7 @@
 
 pub mod connected;
 pub mod error;
+pub mod files;
 pub mod firmware;
 pub mod host;
 pub mod image;
@@ -14,6 +15,7 @@ pub mod keyboard;
 pub mod operation;
 pub mod protocol;
 pub mod recording;
+pub mod release;
 pub mod settings;
 
 pub use connected::{Connected, Running};
@@ -22,3 +24,4 @@ pub use firmware::Firmware;
 pub use host::{BulkDevice, HidChannel, HidDevice, Host, UsbDevice, UsbId};
 pub use keyboard::{KEYBOARDS, Keyboard, Mcu};
 pub use protocol::Event;
+pub use release::{FirmwareFile, Release};
