@@ -34,17 +34,22 @@ jobs:
           rustup default stable
           rustc -vV
 
-      - name: Test the core
-        run: cargo test -p flash-core --locked
+      - name: Test
+        run: cargo test -p flash-core -p flash-device -p qmk-8051-flash-cli --locked
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --workspace --release --locked
 
-      - name: Upload the executable
+      - name: List keyboards
+        run: target/release/qmk-8051-flash-cli list
+
+      - name: Upload the executables
         uses: actions/upload-artifact@v7
         with:
           name: qmk-8051-flash-tool-${{ matrix.target }}
           path: |
+            target/release/qmk-8051-flash-cli
+            target/release/qmk-8051-flash-cli.exe
             target/release/qmk-8051-flash-tool
             target/release/qmk-8051-flash-tool.exe
           if-no-files-found: error

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 pub mod ch555;
-mod hex;
+pub(crate) mod hex;
 pub mod sh68f90a;
 
 use std::fmt;
@@ -106,7 +106,7 @@ fn be16(bytes: &[u8]) -> u16 {
 }
 
 /// Returns the unique USB IDs found in an image's device descriptors, in address order.
-fn usb_ids_in(image: &[u8]) -> Vec<UsbId> {
+pub(crate) fn usb_ids_in(image: &[u8]) -> Vec<UsbId> {
     const DESCRIPTOR_LEN: usize = 18;
     let mut ids = Vec::new();
     for descriptor in image.windows(DESCRIPTOR_LEN) {

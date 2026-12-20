@@ -9,10 +9,99 @@ pub mod sh68f90a;
 
 use std::fmt;
 
-use crate::image::ImageError;
+use crate::connected::{self, Running};
+use crate::error::{Cause, Error, KeyboardState};
+use crate::firmware::{Firmware, Image};
+use crate::host::Host;
+use crate::image::{Format, ImageError};
+use crate::keyboard::Mcu;
+use crate::operation;
+use crate::protocol::Event;
+
+/// Settings read from a keyboard running QMK.
+pub struct SavedSettings {
+    /// Settings file contents accepted by `merge`.
+    pub file: Vec<u8>,
+    /// False if the keyboard needs a replug to start its firmware.
+    pub restarted: bool,
+}
+
+/// Reads settings from the connected keyboard. The saved file contains only the settings on
+/// CH555 keyboards, or the full flash on SH68F90A keyboards.
+pub fn back_up(host: &mut dyn Host, report: &mut dyn FnMut(Event)) -> Result<SavedSettings, Error> {
+    let unchanged = |cause: Cause| cause.with(KeyboardState::Unchanged);
+    let keyboard = connected::find(host).map_err(unchanged)?;
+    match keyboard.running {
+        Running::Qmk => {}
+        Running::Stock => return Err(unchanged(Cause::NoQmkSettings)),
+        _ => return Err(unchanged(Cause::InBootloader)),
+    }
+    match keyboard.mcu {
+        Mcu::Ch555 => Ok(SavedSettings {
+            file: ch555::read(host)?.to_file(),
+            restarted: true,
+        }),
+        Mcu::Sh68f90a => {
+            let backup = operation::back_up(host, report)?;
+            Ok(SavedSettings {
+                file: backup.flash,
+                restarted: backup.restarted,
+            })
+        }
+    }
+}
+
+/// Returns the firmware with the settings from `file` written into its store.
+pub fn merge(firmware: &Firmware, file: &[u8]) -> Result<Firmware, SettingsError> {
+    if !firmware.is_qmk() {
+        return Err(SettingsError::StockFirmware);
+    }
+    let image = match firmware.image() {
+        Image::Ch555(image) => {
+            let settings = ch555::Settings::from_file(file)?;
+            Image::Ch555(ch555::merge(image, &settings)?)
+        }
+        Image::Sh68f90a(image) => {
+            let saved =
+                Firmware::parse(file, Format::Binary).map_err(|_| SettingsError::NotSettings)?;
+            if saved.usb_id() != firmware.usb_id() {
+                return Err(SettingsError::OtherKeyboard);
+            }
+            Image::Sh68f90a(sh68f90a::merge(image, file)?)
+        }
+    };
+    Ok(firmware.with_image(image))
+}
+
+/// Returns whether VIA will reset the key layout and macros in these settings. VIA resets
+/// them whenever the firmware's build date differs from the one stored with the layout; all
+/// other settings are kept.
+pub fn via_resets_layout(firmware: &Firmware, file: &[u8]) -> bool {
+    let Image::Sh68f90a(image) = firmware.image() else {
+        return false;
+    };
+    let old = via_build_date(file);
+    old.is_some() && old != via_build_date(image.firmware())
+}
+
+/// Finds QMK's build timestamp (e.g., `2026-12-19-16:41:07`), present only in firmware with
+/// VIA, and returns the date (the only part VIA compares).
+fn via_build_date(flash: &[u8]) -> Option<&[u8]> {
+    const PATTERN: &[u8] = b"2000-00-00-00:00:00";
+    const DATE_LEN: usize = 10;
+    let timestamp = flash.windows(PATTERN.len()).find(|window| {
+        window.starts_with(b"20")
+            && window.iter().zip(PATTERN).all(|(byte, pattern)| {
+                byte == pattern || pattern.is_ascii_digit() && byte.is_ascii_digit()
+            })
+    })?;
+    Some(&timestamp[..DATE_LEN])
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsError {
+    NotSettings,
+    StockFirmware,
     Backup(ImageError),
     NotSaved,
     TwoStores,
@@ -23,6 +112,8 @@ pub enum SettingsError {
 impl fmt::Display for SettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotSettings => write!(f, "This is not a settings file"),
+            Self::StockFirmware => write!(f, "Settings can only be copied into QMK firmware"),
             Self::Backup(error) => write!(f, "Invalid backup: {error}"),
             Self::NotSaved => write!(f, "The backup has no saved QMK settings"),
             Self::TwoStores => write!(f, "The backup has settings from two different keymaps"),

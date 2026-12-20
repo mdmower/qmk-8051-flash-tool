@@ -163,7 +163,7 @@ fn expect_ok(
     timeout: Duration,
 ) -> Result<(), Cause> {
     let deadline = host.now() + timeout;
-    let mut last = Cause::UnexpectedReply(format!("none to command {command:02X}"));
+    let mut last = Cause::UnexpectedReply(format!("no response to command {command:02X}"));
     while host.now() < deadline {
         let reply = match hid.get_feature(0, 1 + PACKET) {
             Ok(reply) => reply,
@@ -180,7 +180,7 @@ fn expect_ok(
             return Ok(());
         }
         last = Cause::UnexpectedReply(format!(
-            "{} to command {command:02X}",
+            "command {command:02X} returned {}",
             hex(&reply[..reply.len().min(13)])
         ));
         if is_reply {

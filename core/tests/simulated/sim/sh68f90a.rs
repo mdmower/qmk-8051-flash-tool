@@ -16,8 +16,8 @@ const PAGE: usize = 2048;
 const SECTOR: usize = 512;
 const PAGE_REPORT_LEN: usize = 2 + PAGE;
 const LJMP: u8 = 0x02;
-/// Minimum time between an erase and the next request. The actual erase time is unknown, so this
-/// matches the wait used with real keyboards.
+/// Minimum delay between an erase and the next request. Matches the wait used for real
+/// keyboards, which finish erasing in about 0.2 seconds.
 const ERASE_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -116,7 +116,7 @@ impl Sh68f90a {
             (Mode::Firmware(_), Request::SetFeature(report)) => {
                 assert_eq!(report[..], [5, 0x75, 0, 0, 0, 0]);
                 self.mode = BOOTLOADER_STARTED;
-                Reply::restarted()
+                Reply::interrupted()
             }
             (Mode::Bootloader { .. }, Request::SetFeature(report)) => {
                 if report[0] == 5 {
@@ -185,7 +185,7 @@ impl Sh68f90a {
             }
             0x5A => {
                 self.power_up();
-                return Reply::restarted();
+                return Reply::interrupted();
             }
             _ => panic!("unknown command {command:02X}"),
         }

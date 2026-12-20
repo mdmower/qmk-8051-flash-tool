@@ -95,7 +95,7 @@ fn write_image(
     let (first_page, rest) = image.data().split_at(PAGE);
     session.write(PAGE, rest, report)?;
     *keyboard = KeyboardState::FirstPageIncomplete;
-    session.write(0, first_page, report)?;
+    session.write(0, first_page, &mut |_| {})?;
     *keyboard = KeyboardState::Written;
     session.end()?;
     Ok(port)
@@ -187,7 +187,11 @@ impl Session {
             } else {
                 "by the firmware"
             },
-            if reads_flash { "reads" } else { "cannot read" },
+            if reads_flash {
+                "can read"
+            } else {
+                "cannot read"
+            },
         )));
         let info = SessionInfo {
             from_power_up: config.from_power_up,
@@ -321,5 +325,5 @@ fn chunks(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
 }
 
 fn unexpected(command: u8, reply: &[u8]) -> Cause {
-    Cause::UnexpectedReply(format!("{} to command {command:02X}", hex(reply)))
+    Cause::UnexpectedReply(format!("command {command:02X} returned {}", hex(reply)))
 }

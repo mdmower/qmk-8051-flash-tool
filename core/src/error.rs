@@ -7,16 +7,23 @@ use crate::host::{UsbDevice, UsbId};
 
 #[derive(Debug)]
 pub enum Cause {
+    NoKeyboard,
     NotFound(Vec<UsbId>),
     SeveralFound(Vec<UsbDevice>),
     DidNotAppear(UsbId),
     NotReplugged,
     OtherKeyboard,
     InBootloader,
+    /// Flash cannot be read from CH555 keyboards once QMK replaces the stock firmware.
+    CannotReadFlash,
+    WrongFirmware,
     ReadsDiffer,
+    NoQmkSettings,
     NoStoreCommands,
     UnexpectedReply(String),
-    Mismatch { address: usize },
+    Mismatch {
+        address: usize,
+    },
     Usb(io::Error),
 }
 
@@ -38,6 +45,7 @@ impl From<io::Error> for Cause {
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoKeyboard => write!(f, "No supported keyboard found"),
             Self::NotFound(ids) => {
                 let ids: Vec<_> = ids.iter().map(UsbId::to_string).collect();
                 write!(f, "No keyboard found ({})", ids.join(", "))
@@ -57,7 +65,16 @@ impl fmt::Display for Cause {
             Self::NotReplugged => write!(f, "The keyboard was not unplugged and plugged back in"),
             Self::OtherKeyboard => write!(f, "A different keyboard was plugged in"),
             Self::InBootloader => write!(f, "The keyboard is already in bootloader mode"),
+            Self::CannotReadFlash => write!(
+                f,
+                "This keyboard can only be backed up while running stock firmware"
+            ),
+            Self::WrongFirmware => write!(f, "This firmware is for a different keyboard"),
             Self::ReadsDiffer => write!(f, "Reading the flash twice returned different data"),
+            Self::NoQmkSettings => write!(
+                f,
+                "The keyboard is running stock firmware, so it has no QMK settings to keep"
+            ),
             Self::NoStoreCommands => write!(f, "This firmware cannot back up its settings"),
             Self::UnexpectedReply(reply) => write!(f, "Unexpected reply: {reply}"),
             Self::Mismatch { address } => {

@@ -30,13 +30,18 @@ pub enum Event {
     Replug,
     /// The keyboard is restarting into its firmware.
     StartingFirmware,
+    /// An attempt failed; another will start once the keyboard is ready.
+    Retrying {
+        error: String,
+        attempts_left: usize,
+    },
     Detail(String),
 }
 
 /// How long to wait for a keyboard to appear on USB after restarting.
 pub const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let bytes: Vec<_> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
     bytes.join(" ")
 }

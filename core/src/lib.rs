@@ -5,14 +5,20 @@
 //! go through the `Host` trait, allowing tests to run the protocols against simulated
 //! keyboards.
 
+pub mod connected;
 pub mod error;
+pub mod firmware;
 pub mod host;
 pub mod image;
 pub mod keyboard;
+pub mod operation;
 pub mod protocol;
+pub mod recording;
 pub mod settings;
 
+pub use connected::{Connected, Running};
 pub use error::{Cause, Error, KeyboardState};
+pub use firmware::Firmware;
 pub use host::{BulkDevice, HidChannel, HidDevice, Host, UsbDevice, UsbId};
 pub use keyboard::{KEYBOARDS, Keyboard, Mcu};
 pub use protocol::Event;

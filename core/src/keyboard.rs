@@ -8,7 +8,7 @@ pub enum Mcu {
     Sh68f90a,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Keyboard {
     pub name: &'static str,
     /// Name used in QMK targets (`redragon/k580`) and release filenames (`redragon_k580_via.bin`).
@@ -20,16 +20,6 @@ pub struct Keyboard {
     /// Whether the keyboard has a wireless mode switch. USB only works when the switch is set to
     /// OFF.
     pub has_mode_switch: bool,
-}
-
-impl Keyboard {
-    /// Returns the USB ID this keyboard will have after flashing an image containing `image_ids`,
-    /// or `None` if the image is for another keyboard.
-    pub fn firmware_id(&self, image_ids: &[UsbId]) -> Option<UsbId> {
-        [self.qmk_id, self.stock_id]
-            .into_iter()
-            .find(|id| image_ids.contains(id))
-    }
 }
 
 pub const CH555_STOCK_ID: UsbId = UsbId::new(0x320f, 0x5000);
@@ -118,14 +108,5 @@ mod tests {
                 assert_ne!(a.target, b.target);
             }
         }
-    }
-
-    #[test]
-    fn firmware_id_prefers_qmk_and_rejects_other_keyboards() {
-        let k580 = &KEYBOARDS[3];
-        let k582 = &KEYBOARDS[4];
-        assert_eq!(k580.firmware_id(&[k580.qmk_id]), Some(k580.qmk_id));
-        assert_eq!(k580.firmware_id(&[CH555_STOCK_ID]), Some(CH555_STOCK_ID));
-        assert_eq!(k580.firmware_id(&[k582.qmk_id]), None);
     }
 }

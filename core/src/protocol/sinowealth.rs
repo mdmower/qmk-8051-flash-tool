@@ -173,7 +173,7 @@ fn start_bootloader(
 
 fn not_the_bootloader(data: &[u8]) -> Cause {
     Cause::UnexpectedReply(format!(
-        "0x{FIRMWARE_SIZE:04X} holds {}, not the bootloader",
+        "0x{FIRMWARE_SIZE:04X} contains {}, not the bootloader",
         hex(&data[..BOOTLOADER_PROLOGUE.len()])
     ))
 }
@@ -209,7 +209,7 @@ impl Session {
             let reply = self.hid.get_feature(PAGE_REPORT, PAGE_REPORT_LEN)?;
             if reply.len() != PAGE_REPORT_LEN || reply[..2] != [PAGE_REPORT, PAGE_READ] {
                 return Err(Cause::UnexpectedReply(format!(
-                    "{} bytes starting {} to a page read",
+                    "page read returned {} bytes starting with {}",
                     reply.len(),
                     hex(&reply[..reply.len().min(2)])
                 )));

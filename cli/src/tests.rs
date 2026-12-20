@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Tests CLI commands against the simulated keyboards from `flash-core`.
+
+use std::fs;
+use std::path::PathBuf;
+
+use clap::{CommandFactory, Parser};
+use flash_core::{Event, UsbId};
+use tempfile::TempDir;
+
+use crate::Cli;
+use crate::commands::{self, FlashOptions};
+use crate::failure::Failure;
+use crate::screen::Ui;
+use images::{
+    ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, intel_hex, keyboard,
+    put_settings_slot, sh68f90a_firmware, sh68f90a_running,
+};
+use sim::ch555::Store;
+use sim::{Chip, Fault, World};
+
+#[allow(dead_code)]
+#[path = "../../core/tests/simulated/images.rs"]
+mod images;
+#[allow(dead_code)]
+#[path = "../../core/tests/simulated/sim/mod.rs"]
+mod sim;
+
+#[derive(Default)]
+struct FakeUi {
+    world: World,
+    declines: bool,
+    lines: Vec<String>,
+    questions: Vec<String>,
+    /// Cuts power at the given request number after each erase.
+    fault: Option<(usize, Fault)>,
+}
+
+impl FakeUi {
+    fn new(world: &World) -> Self {
+        Self {
+            world: world.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn output(&self) -> String {
+        self.lines.join("\n")
+    }
+}
+
+impl Ui for FakeUi {
+    fn line(&mut self, text: &str) {
+        self.lines.push(text.to_owned());
+    }
+
+    fn confirm(&mut self, question: &str) -> bool {
+        self.questions.push(question.to_owned());
+        !self.declines
+    }
+
+    fn ask_for_bootloader(&mut self) {
+        self.world.press_fn_esc();
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Replug => self.world.schedule_replug(0, "1-1"),
+            Event::Erasing => {
+                if let Some((request, fault)) = self.fault {
+                    self.world.fail_at(request, fault);
+                }
+            }
+            Event::Retrying { .. } => {
+                self.world.clear_fault();
+                self.world.replug();
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self) {}
+}
+
+struct Setup {
+    folder: TempDir,
+    world: World,
+    ui: FakeUi,
+}
+
+impl Setup {
+    fn new(world: World) -> Self {
+        Self {
+            folder: tempfile::tempdir().unwrap(),
+            ui: FakeUi::new(&world),
+            world,
+        }
+    }
+
+    fn file(&self, name: &str, data: &[u8]) -> PathBuf {
+        let path = self.folder.path().join(name);
+        fs::write(&path, data).unwrap();
+        path
+    }
+
+    fn options(&self, image: &[u8]) -> FlashOptions {
+        FlashOptions {
+            file: self.file("image.bin", image),
+            keep_settings: false,
+            settings: None,
+            no_backup: false,
+            yes: false,
+            folder: self.folder.path().to_owned(),
+        }
+    }
+
+    fn flash(&mut self, options: &FlashOptions) -> Result<(), Failure> {
+        commands::flash(&mut self.world.clone(), options, &mut self.ui)
+    }
+
+    /// Returns the contents of all files starting with `prefix`, sorted by filename.
+    fn saved(&self, prefix: &str) -> Vec<Vec<u8>> {
+        let entries = fs::read_dir(self.folder.path()).unwrap();
+        let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+        paths.sort();
+        paths
+            .iter()
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                name.starts_with(prefix)
+            })
+            .map(|path| fs::read(path).unwrap())
+            .collect()
+    }
+}
+
+fn id(target: &str) -> UsbId {
+    keyboard(target).qmk_id
+}
+
+fn k580_image() -> Vec<u8> {
+    ch555_qmk(id("k580"), 0x3000)
+}
+
+fn k580_with_stock_firmware() -> World {
+    let mut chip = ch555_chip(false);
+    chip.firmware.push((k580_image(), id("k580")));
+    World::new(Chip::Ch555(chip))
+}
+
+fn k668_image(build_date: &str) -> Vec<u8> {
+    let mut image = sh68f90a_firmware(id("k668"), 0x8000);
+    let timestamp = format!("{build_date}-12:34:56");
+    image[0x0400..0x0400 + timestamp.len()].copy_from_slice(timestamp.as_bytes());
+    image
+}
+
+/// Creates a K668 running QMK with saved settings that can also run `new_image`.
+fn k668_with_settings(new_image: &[u8]) -> World {
+    let mut old = k668_image("2026-12-11");
+    put_settings_slot(&mut old, 4, 0, 7);
+    let world = sh68f90a_running(&old, id("k668"));
+    // Exclude the store area, since it will hold settings after flashing.
+    let code = new_image[..0xDE00].to_vec();
+    world.sh68f90a().firmware.push((code, id("k668")));
+    world
+}
+
+#[test]
+fn arguments_are_consistent() {
+    Cli::command().debug_assert();
+    let parse = |arguments: &[&str]| Cli::try_parse_from(arguments).is_ok();
+    assert!(parse(&["cli", "flash", "a.bin", "--keep-settings", "-y"]));
+    assert!(parse(&["cli", "backup", "a.bin", "--log", "b.txt"]));
+    assert!(!parse(&[
+        "cli",
+        "flash",
+        "a.bin",
+        "--keep-settings",
+        "--settings",
+        "b.bin"
+    ]));
+}
+
+#[test]
+fn first_install_saves_a_backup() {
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    let options = setup.options(&k580_image());
+    setup.flash(&options).unwrap();
+    assert_eq!(setup.saved("k580_stock_"), [ch555_stock()]);
+    assert_eq!(setup.world.usb_id(), Some(id("k580")));
+    assert_eq!(setup.ui.questions.len(), 1);
+    assert!(setup.ui.questions[0].contains("K580RGB"));
+}
+
+#[test]
+fn does_not_overwrite_an_earlier_backup() {
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    setup.ui.declines = true;
+    let options = setup.options(&k580_image());
+    for _ in 0..3 {
+        setup.flash(&options).unwrap();
+    }
+    assert_eq!(setup.saved("k580_stock_").len(), 3);
+    assert_eq!(setup.world.flash(), ch555_stock());
+}
+
+#[test]
+fn installs_without_a_backup_if_told_to() {
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    let options = FlashOptions {
+        no_backup: true,
+        yes: true,
+        ..setup.options(&k580_image())
+    };
+    setup.flash(&options).unwrap();
+    assert!(setup.saved("k580_stock_").is_empty());
+    assert!(setup.ui.questions.is_empty());
+    assert_eq!(setup.world.usb_id(), Some(id("k580")));
+}
+
+#[test]
+fn updates_from_qmk_after_fn_esc() {
+    let old = ch555_qmk(id("k580"), 0x2000);
+    let world = ch555_running(&old, id("k580"), false);
+    world.ch555().firmware.push((k580_image(), id("k580")));
+    let mut setup = Setup::new(world);
+    let options = setup.options(&k580_image());
+    setup.flash(&options).unwrap();
+    assert!(setup.world.flash().starts_with(&k580_image()));
+    assert!(setup.saved("k580_").is_empty());
+}
+
+#[test]
+fn refuses_firmware_for_another_keyboard() {
+    let world = ch555_running(&k580_image(), id("k580"), false);
+    let mut setup = Setup::new(world);
+    let before = setup.world.flash();
+    for image in [
+        ch555_qmk(id("k582"), 0x3000),
+        sh68f90a_firmware(id("k668"), 0x8000),
+        sh68f90a_firmware(keyboard("k668").stock_id, 0x8000),
+        filler(0x3000, 9),
+    ] {
+        let options = setup.options(&image);
+        setup.flash(&options).unwrap_err();
+    }
+    assert!(setup.ui.questions.is_empty());
+    assert_eq!(setup.world.flash(), before);
+}
+
+#[test]
+fn keeps_sh68f90a_settings() {
+    for (build_date, resets) in [("2026-12-11", false), ("2026-12-19", true)] {
+        let image = k668_image(build_date);
+        let mut setup = Setup::new(k668_with_settings(&image));
+        let options = FlashOptions {
+            keep_settings: true,
+            ..setup.options(&image)
+        };
+        let store = 0xDE00..0xE600;
+        let settings = setup.world.flash()[store.clone()].to_vec();
+        setup.flash(&options).unwrap();
+        assert_eq!(setup.saved("k668_settings_").len(), 1);
+        assert!(setup.world.flash()[store] == settings);
+        assert!(setup.world.flash()[3..0xDE00] == image[3..0xDE00]);
+        assert_eq!(setup.ui.output().contains("VIA will reset"), resets);
+    }
+}
+
+#[test]
+fn keeps_ch555_settings() {
+    let world = ch555_running(&k580_image(), id("k580"), false);
+    world.ch555().store = Some(Store {
+        address: 0xDF80,
+        layout: 0x0125,
+        eeprom: filler(2048, 5),
+        changes: false,
+    });
+    let mut setup = Setup::new(world);
+    let options = FlashOptions {
+        keep_settings: true,
+        ..setup.options(&k580_image())
+    };
+    setup.flash(&options).unwrap();
+    assert!(setup.world.flash()[0xDF80..0xDF80 + 2048] == filler(2048, 5));
+
+    // The saved settings file works on its own.
+    let settings = setup.saved("k580_settings_").remove(0);
+    let mut setup = Setup::new(ch555_running(&k580_image(), id("k580"), false));
+    let options = FlashOptions {
+        settings: Some(setup.file("settings.bin", &settings)),
+        ..setup.options(&k580_image())
+    };
+    setup.flash(&options).unwrap();
+    assert!(setup.world.flash()[0xDF80..0xDF80 + 2048] == filler(2048, 5));
+}
+
+#[test]
+fn rejects_unusable_settings_before_writing() {
+    let image = k668_image("2026-12-19");
+    let mut setup = Setup::new(k668_with_settings(&image));
+    let before = setup.world.flash();
+    for settings in [filler(100, 3), k668_image("2026-12-11")] {
+        let options = FlashOptions {
+            settings: Some(setup.file("settings.bin", &settings)),
+            ..setup.options(&image)
+        };
+        setup.flash(&options).unwrap_err();
+    }
+    assert_eq!(setup.world.flash(), before);
+}
+
+#[test]
+fn retries_after_the_cable_is_pulled() {
+    let image = k668_image("2026-12-19");
+    let mut setup = Setup::new(k668_with_settings(&image));
+    setup.ui.fault = Some((5, Fault::During));
+    let options = FlashOptions {
+        keep_settings: true,
+        ..setup.options(&image)
+    };
+    let failure = setup.flash(&options).unwrap_err();
+    // Since the fault repeats on every attempt, the failure message gives the user a retry
+    // command that reuses the saved settings.
+    let help = failure.help.join("\n");
+    assert!(help.contains("--settings"), "{help}");
+
+    setup.world.clear_fault();
+    setup.world.replug();
+    setup.ui.fault = None;
+    let settings = fs::read_dir(setup.folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains("k668_settings_"));
+    let options = FlashOptions {
+        keep_settings: false,
+        settings,
+        ..options
+    };
+    setup.flash(&options).unwrap();
+    assert_eq!(setup.world.usb_id(), Some(id("k668")));
+}
+
+#[test]
+fn backup_does_not_replace_a_file() {
+    let setup = Setup::new(k580_with_stock_firmware());
+    let mut ui = FakeUi::new(&setup.world);
+    let existing = setup.file("existing.bin", b"data");
+    commands::back_up(&mut setup.world.clone(), &existing, &mut ui).unwrap_err();
+    assert_eq!(fs::read(&existing).unwrap(), b"data");
+
+    let new = setup.folder.path().join("new.bin");
+    commands::back_up(&mut setup.world.clone(), &new, &mut ui).unwrap();
+    assert_eq!(fs::read(&new).unwrap(), ch555_stock());
+}
+
+#[test]
+fn a_failed_backup_leaves_no_file() {
+    let setup = Setup::new(ch555_running(&k580_image(), id("k580"), false));
+    let file = setup.folder.path().join("backup.bin");
+    let mut ui = FakeUi::new(&setup.world);
+    commands::back_up(&mut setup.world.clone(), &file, &mut ui).unwrap_err();
+    assert!(!file.exists());
+}
+
+#[test]
+fn describes_files() {
+    let setup = Setup::new(World::default());
+    let mut ui = FakeUi::new(&setup.world);
+    let hex = intel_hex(&sh68f90a_firmware(id("k668"), 0x8000));
+    for (name, data) in [
+        ("a.bin", k580_image()),
+        ("b.hex", hex),
+        ("c.bin", ch555_stock()),
+    ] {
+        commands::check(&setup.file(name, &data), &mut ui).unwrap();
+    }
+    assert!(ui.lines[0].starts_with("a.bin is QMK firmware for Redragon K580RGB"));
+    assert!(ui.lines[1].starts_with("b.hex is QMK firmware for Redragon K668"));
+    assert!(ui.lines[2].starts_with("c.bin is a stock firmware backup for Redragon K551RGB-1"));
+}

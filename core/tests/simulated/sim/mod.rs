@@ -68,6 +68,15 @@ impl Reply {
         }
     }
 
+    /// Returns a reply where the chip restarted before finishing the request, so the host sees
+    /// an error.
+    pub fn interrupted() -> Self {
+        Self {
+            restarted: true,
+            ..Self::stall()
+        }
+    }
+
     pub fn after(self, delay: Duration) -> Self {
         Self { delay, ..self }
     }

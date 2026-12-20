@@ -29,6 +29,52 @@ pub struct Settings {
     eeprom: Vec<u8>,
 }
 
+const FILE_MAGIC: &[u8; 4] = b"RDEE";
+const FILE_FORMAT: u8 = 1;
+const FILE_HEADER_LEN: usize = 16;
+
+impl Settings {
+    /// Encodes the settings in the format used by `ch555_store.py` in `qmk-8051`: magic,
+    /// format, an unused byte, five 16-bit values, and the EEPROM contents.
+    pub fn to_file(&self) -> Vec<u8> {
+        let mut file = FILE_MAGIC.to_vec();
+        file.extend([FILE_FORMAT, 0]);
+        for value in [
+            self.usb_id.vendor,
+            self.usb_id.product,
+            self.eeprom.len() as u16,
+            self.store_address as u16,
+            self.layout,
+        ] {
+            file.extend(value.to_le_bytes());
+        }
+        file.extend(&self.eeprom);
+        file
+    }
+
+    pub fn from_file(file: &[u8]) -> Result<Self, SettingsError> {
+        let (header, eeprom) = file
+            .split_at_checked(FILE_HEADER_LEN)
+            .ok_or(SettingsError::NotSettings)?;
+        let le16 = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+        let size = usize::from(le16(10));
+        let store_address = usize::from(le16(12));
+        let is_valid = header.starts_with(FILE_MAGIC)
+            && header[4] == FILE_FORMAT
+            && size == eeprom.len()
+            && is_store(size, store_address);
+        if !is_valid {
+            return Err(SettingsError::NotSettings);
+        }
+        Ok(Self {
+            usb_id: UsbId::new(le16(6), le16(8)),
+            store_address,
+            layout: le16(14),
+            eeprom: eeprom.to_vec(),
+        })
+    }
+}
+
 pub fn read(host: &mut dyn Host) -> Result<Settings, Error> {
     read_settings(host).map_err(|cause| cause.with(KeyboardState::Unchanged))
 }
@@ -48,14 +94,9 @@ fn read_settings(host: &mut dyn Host) -> Result<Settings, Cause> {
     let le16 = |at: usize| u16::from_le_bytes([info[at], info[at + 1]]);
     let size = usize::from(le16(2));
     let store_address = usize::from(le16(4));
-    let is_store = info[1] == 1
-        && size != 0
-        && size.is_multiple_of(PAGE)
-        && store_address.is_multiple_of(PAGE)
-        && store_address + 2 * (size + PAGE) == CODE_SIZE;
-    if !is_store {
+    if info[1] != 1 || !is_store(size, store_address) {
         return Err(Cause::UnexpectedReply(format!(
-            "store of {size} bytes at 0x{store_address:04X}"
+            "settings store of {size} bytes at 0x{store_address:04X}"
         )));
     }
     let eeprom = read_eeprom(host, hid.as_mut(), size)?;
@@ -68,6 +109,14 @@ fn read_settings(host: &mut dyn Host) -> Result<Settings, Cause> {
         layout: le16(6),
         eeprom,
     })
+}
+
+/// The store holds two slots, each with a header page, and ends at the top of the firmware region.
+fn is_store(size: usize, address: usize) -> bool {
+    size != 0
+        && size.is_multiple_of(PAGE)
+        && address.is_multiple_of(PAGE)
+        && address + 2 * (size + PAGE) == CODE_SIZE
 }
 
 fn read_eeprom(
@@ -83,7 +132,7 @@ fn read_eeprom(
         let reply = command(host, hid, &request)?;
         if reply[0] == REFUSED {
             return Err(Cause::UnexpectedReply(format!(
-                "read of {len} bytes at {} refused",
+                "refused to read {len} bytes at {}",
                 eeprom.len()
             )));
         }

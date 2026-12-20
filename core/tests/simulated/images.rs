@@ -4,8 +4,8 @@ use flash_core::image::ch555;
 use flash_core::image::sh68f90a::{self, FIRMWARE_SIZE, MARKER};
 use flash_core::{KEYBOARDS, Keyboard, UsbId};
 
-use crate::sim::sh68f90a::Sh68f90a;
-use crate::sim::{Chip, World, ch555::Ch555};
+use super::sim::sh68f90a::Sh68f90a;
+use super::sim::{Chip, World, ch555::Ch555};
 
 pub fn keyboard(target: &str) -> &'static Keyboard {
     KEYBOARDS

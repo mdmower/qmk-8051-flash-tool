@@ -6,6 +6,7 @@ mod ch555;
 mod ch555_settings;
 mod image_checks;
 mod images;
+mod operation;
 mod sh68f90a;
 mod sim;
 

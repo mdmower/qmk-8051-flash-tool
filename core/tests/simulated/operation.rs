@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
+
+use flash_core::image::Format;
+use flash_core::image::ch555::CODE_SIZE;
+use flash_core::recording::{Log, RecordingHost};
+use flash_core::{Cause, Event, Firmware, KEYBOARDS, KeyboardState, operation};
+
+use crate::images::{
+    ch555_chip, ch555_qmk, ch555_running, ch555_stock, keyboard, sh68f90a_firmware,
+    sh68f90a_running,
+};
+use crate::sim::{Chip, Fault, World};
+
+fn k580_firmware() -> Firmware {
+    let image = ch555_qmk(keyboard("k580").qmk_id, 0x3000);
+    Firmware::parse(&image, Format::Binary).unwrap()
+}
+
+fn k580_in_bootloader() -> World {
+    let id = keyboard("k580").qmk_id;
+    let world = ch555_running(&ch555_qmk(id, 0x3000), id, true);
+    world.press_fn_esc();
+    world
+}
+
+#[test]
+fn identifies_firmware_for_every_keyboard() {
+    for keyboard in &KEYBOARDS {
+        let image = match keyboard.mcu {
+            flash_core::Mcu::Ch555 => ch555_qmk(keyboard.qmk_id, 0x3000),
+            flash_core::Mcu::Sh68f90a => sh68f90a_firmware(keyboard.qmk_id, 0x8000),
+        };
+        let firmware = Firmware::parse(&image, Format::Binary).unwrap();
+        assert_eq!(firmware.keyboards(), [keyboard]);
+        assert!(firmware.is_qmk());
+    }
+    let stock = Firmware::parse(&ch555_stock(), Format::Binary).unwrap();
+    assert_eq!(stock.keyboards().len(), 6);
+    assert!(!stock.is_qmk());
+}
+
+/// Cuts power during each of the first `failures` attempts and returns the number of retries.
+fn flash_with_failures(world: &World, failures: usize) -> (usize, Result<(), flash_core::Error>) {
+    let mut retries = 0;
+    let mut report = |event| match event {
+        Event::Erasing if retries < failures => world.fail_at(10, Fault::During),
+        Event::Retrying { .. } => {
+            retries += 1;
+            world.clear_fault();
+            world.replug();
+        }
+        _ => {}
+    };
+    let result = operation::flash(&mut world.clone(), &k580_firmware(), &mut report);
+    (retries, result)
+}
+
+#[test]
+fn retries_a_failed_flash_twice() {
+    for failures in 0..=2 {
+        let world = k580_in_bootloader();
+        let (retries, result) = flash_with_failures(&world, failures);
+        result.unwrap();
+        assert_eq!(retries, failures);
+        assert_eq!(world.usb_id(), Some(keyboard("k580").qmk_id));
+    }
+    let (retries, result) = flash_with_failures(&k580_in_bootloader(), 3);
+    assert_eq!(retries, 2);
+    assert_eq!(result.unwrap_err().keyboard, KeyboardState::NeedsFlash);
+}
+
+#[test]
+fn does_not_retry_with_another_keyboard() {
+    let id = keyboard("k580").qmk_id;
+    let world = ch555_running(&ch555_qmk(id, 0x3000), id, false);
+    world.press_fn_esc();
+    let mut other = ch555_chip(false);
+    other.uid[0] ^= 1;
+    other.flash[..CODE_SIZE].fill(0);
+    let before = other.flash.clone();
+    let mut other = Some(other);
+    let mut report = |event| match event {
+        Event::Replug => {
+            let other = world.add("1-9", Chip::Ch555(other.take().unwrap()));
+            world.schedule_replug(other, "1-1");
+        }
+        Event::Retrying { .. } => panic!("retried"),
+        _ => {}
+    };
+    let error = operation::flash(&mut world.clone(), &k580_firmware(), &mut report).unwrap_err();
+    assert!(matches!(error.cause, Cause::OtherKeyboard), "{error}");
+    assert!(world.flash_of(1) == before);
+}
+
+#[test]
+fn does_not_write_firmware_for_another_keyboard() {
+    let keyboard = keyboard("k668");
+    let world = sh68f90a_running(&sh68f90a_firmware(keyboard.qmk_id, 0x8000), keyboard.qmk_id);
+    let result = operation::flash(&mut world.clone(), &k580_firmware(), &mut |_| {});
+    let error = result.unwrap_err();
+    assert!(matches!(error.cause, Cause::WrongFirmware), "{error}");
+    assert_eq!(world.take_requests(), []);
+}
+
+#[derive(Clone, Default)]
+struct Buffer(Rc<RefCell<Vec<u8>>>);
+
+impl io::Write for Buffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn records_every_request() {
+    let world = k580_in_bootloader();
+    let buffer = Buffer::default();
+    let mut host = world.clone();
+    let mut host = RecordingHost::new(&mut host, Log::new(buffer.clone()));
+    operation::flash(&mut host, &k580_firmware(), &mut |_| {}).unwrap();
+
+    let log = String::from_utf8(buffer.0.borrow().clone()).unwrap();
+    // The log also contains the final read, which fails because the keyboard restarted.
+    let requests = log
+        .lines()
+        .filter(|line| line.contains("  write ") || line.contains("  read: "))
+        .filter(|line| !line.contains("failed"));
+    assert_eq!(requests.count(), world.take_requests().len());
+    assert!(log.contains("  connected: 4348:55e0 at 1-1\n"));
+    assert!(log.contains("  disconnected: 4348:55e0 at 1-1\n"));
+    assert!(log.contains("  write A7 02 00 1F 00\n"));
+}

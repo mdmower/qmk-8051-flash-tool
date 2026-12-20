@@ -1,0 +1,19 @@
+[package]
+name = "qmk-8051-flash-cli"
+description = "Command-line flash tool for keyboards that run qmk-8051 firmware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = "3"
+flash-core = { path = "../core" }
+flash-device = { path = "../device" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
