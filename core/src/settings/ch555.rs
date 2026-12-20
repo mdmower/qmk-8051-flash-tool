@@ -7,7 +7,7 @@
 use std::io;
 use std::time::Duration;
 
-use super::{SettingsError, store_sum};
+use super::{SLOT_LAYOUT, SLOT_MAGIC, SettingsError, store_sum};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{HidChannel, HidDevice, Host, UsbId, find_only};
 use crate::image::ch555::{CODE_SIZE, Image, PAGE};
@@ -188,10 +188,10 @@ pub fn merge(image: &Image, settings: &Settings) -> Result<Image, SettingsError>
 fn slot_header(eeprom: &[u8], layout: u16) -> [u8; PAGE] {
     const SEQUENCE: u16 = 1;
     let mut header = [0; PAGE];
-    header[..2].copy_from_slice(b"QE");
+    header[..2].copy_from_slice(SLOT_MAGIC);
     header[2..4].copy_from_slice(&SEQUENCE.to_le_bytes());
     header[4..6].copy_from_slice(&store_sum(eeprom).to_le_bytes());
-    header[7..9].copy_from_slice(&layout.to_le_bytes());
+    header[SLOT_LAYOUT..SLOT_LAYOUT + 2].copy_from_slice(&layout.to_le_bytes());
     header[9] = (eeprom.len() / PAGE) as u8;
     let sum = header.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
     header[6] = 0xFF - sum;

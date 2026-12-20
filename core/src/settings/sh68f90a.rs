@@ -2,7 +2,7 @@
 
 //! Settings for SH68F90A keyboards, extracted from a full flash backup.
 
-use super::{SettingsError, store_sum};
+use super::{SLOT_MAGIC, SettingsError, store_sum};
 use crate::image::Format;
 use crate::image::sh68f90a::{Image, MARKER};
 
@@ -18,9 +18,8 @@ struct Slot {
     sectors: usize,
 }
 
-/// Returns the image with the backup's newest settings written into the store's first slot. If
-/// the new firmware expects a different size or layout, it ignores them and falls back to
-/// defaults.
+/// Returns `image` with the newest settings from `backup` written into the first store slot.
+/// Does not check whether the firmware will load them.
 pub fn merge(image: &Image, backup: &[u8]) -> Result<Image, SettingsError> {
     let backup = Image::parse(backup, Format::Binary).map_err(SettingsError::Backup)?;
     let slot = newest_slot(backup.firmware())?;
@@ -73,7 +72,7 @@ fn sequence_number(firmware: &[u8], sectors: usize, slot: usize) -> Option<u16> 
     let sum = header[..HEADER_LEN - 1]
         .iter()
         .fold(0u8, |sum, &byte| sum.wrapping_add(byte));
-    let valid = header.starts_with(b"QE")
+    let valid = header.starts_with(SLOT_MAGIC)
         && header[HEADER_LEN - 1] == 0xA5
         && usize::from(header[9]) == sectors
         && sum == 0xFF

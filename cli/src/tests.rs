@@ -14,7 +14,7 @@ use crate::commands::{self, FlashOptions};
 use crate::failure::Failure;
 use crate::screen::Ui;
 use images::{
-    ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, intel_hex, keyboard,
+    SettingsRecord, ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, intel_hex, keyboard,
     put_settings_slot, sh68f90a_firmware, sh68f90a_running,
 };
 use sim::ch555::Store;
@@ -310,6 +310,61 @@ fn rejects_unusable_settings_before_writing() {
         setup.flash(&options).unwrap_err();
     }
     assert_eq!(setup.world.flash(), before);
+}
+
+/// Returns K668 firmware with a record that matches the settings from `k668_with_settings`
+/// except for `change`.
+fn k668_image_with_record(change: impl Fn(&mut SettingsRecord)) -> Vec<u8> {
+    let mut image = k668_image("2026-12-11");
+    let mut record = SettingsRecord::matching(&filler(2032, 7), 0xDE00);
+    change(&mut record);
+    record.put(&mut image);
+    image
+}
+
+#[test]
+fn stops_if_the_firmware_cannot_load_the_settings() {
+    let image = k668_image_with_record(|record| record.layout = 0);
+    let mut setup = Setup::new(k668_with_settings(&image));
+    let before = setup.world.flash();
+    let options = FlashOptions {
+        keep_settings: true,
+        yes: true,
+        ..setup.options(&image)
+    };
+    let failure = setup.flash(&options).unwrap_err();
+    assert!(failure.help[0].contains("without --keep-settings"));
+
+    let settings = setup.saved("k668_settings_").remove(0);
+    let options = FlashOptions {
+        keep_settings: false,
+        settings: Some(setup.file("settings.bin", &settings)),
+        ..options
+    };
+    let failure = setup.flash(&options).unwrap_err();
+    assert!(failure.help[0].contains("without --settings"));
+    assert_eq!(setup.world.flash(), before);
+
+    let options = FlashOptions {
+        settings: None,
+        ..options
+    };
+    setup.flash(&options).unwrap();
+    assert!(setup.world.flash()[3..0xDE00] == image[3..0xDE00]);
+}
+
+#[test]
+fn says_when_the_firmware_resets_the_keyboard_data() {
+    for (version_change, resets) in [(0, false), (1, true)] {
+        let image = k668_image_with_record(|record| record.keyboard_data_version ^= version_change);
+        let mut setup = Setup::new(k668_with_settings(&image));
+        let options = FlashOptions {
+            keep_settings: true,
+            ..setup.options(&image)
+        };
+        setup.flash(&options).unwrap();
+        assert_eq!(setup.ui.output().contains("lighting"), resets);
+    }
 }
 
 #[test]

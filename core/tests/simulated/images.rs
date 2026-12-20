@@ -135,6 +135,44 @@ pub fn settings_sum(data: &[u8]) -> u16 {
     })
 }
 
+/// Layout number in the header of every simulated settings slot.
+pub const SETTINGS_LAYOUT: u16 = 0x0125;
+
+/// Record embedded in QMK firmware describing the settings it loads.
+#[derive(Clone, Copy)]
+pub struct SettingsRecord {
+    pub format: u8,
+    pub size: u16,
+    pub store_address: u16,
+    pub layout: u16,
+    pub magic: u16,
+    pub keyboard_data_version: u32,
+}
+
+impl SettingsRecord {
+    /// Returns a record for firmware that will load all of these settings.
+    pub fn matching(eeprom: &[u8], store_address: u16) -> Self {
+        Self {
+            format: 1,
+            size: eeprom.len() as u16,
+            store_address,
+            layout: SETTINGS_LAYOUT,
+            magic: u16::from_le_bytes([eeprom[0], eeprom[1]]),
+            keyboard_data_version: u32::from_le_bytes(eeprom[15..19].try_into().unwrap()),
+        }
+    }
+
+    pub fn put(&self, image: &mut [u8]) {
+        let mut record = b"QEEPROM".to_vec();
+        record.push(self.format);
+        for value in [self.size, self.store_address, self.layout, self.magic] {
+            record.extend(value.to_le_bytes());
+        }
+        record.extend(self.keyboard_data_version.to_le_bytes());
+        put(image, 0x0300, &record);
+    }
+}
+
 pub fn put_settings_slot(firmware: &mut [u8], sectors: usize, slot: usize, sequence: u16) {
     const STORE_END: usize = 0xEE00;
     let len = sectors * 512;
@@ -144,7 +182,7 @@ pub fn put_settings_slot(firmware: &mut [u8], sectors: usize, slot: usize, seque
     header[..2].copy_from_slice(b"QE");
     header[2..4].copy_from_slice(&sequence.to_le_bytes());
     header[4..6].copy_from_slice(&settings_sum(&data).to_le_bytes());
-    header[7..9].copy_from_slice(&0x0125_u16.to_le_bytes());
+    header[7..9].copy_from_slice(&SETTINGS_LAYOUT.to_le_bytes());
     header[9] = sectors as u8;
     header[6] = 0xFF - header.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
     header[15] = 0xA5;

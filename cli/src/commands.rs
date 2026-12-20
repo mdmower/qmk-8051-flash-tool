@@ -111,11 +111,18 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         settings_file = Some(save_settings(host, model, options, ui)?);
     }
     let mut via_resets_layout = false;
+    let mut resets_keyboard_data = false;
     if let Some(path) = &settings_file {
         let file = files::read(path)?;
-        firmware =
-            settings::merge(&firmware, &file).map_err(|error| Failure::file(path, &error))?;
+        let option = if options.keep_settings {
+            "--keep-settings"
+        } else {
+            "--settings"
+        };
+        firmware = settings::merge(&firmware, &file)
+            .map_err(|error| Failure::settings(path, &error, option))?;
         via_resets_layout = settings::via_resets_layout(&firmware, &file);
+        resets_keyboard_data = settings::resets_keyboard_data(&firmware);
     }
 
     if keyboard.running == Running::Stock && !options.no_backup {
@@ -128,6 +135,12 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
     }
 
     ui.line(&describe(&options.file, &firmware));
+    if resets_keyboard_data {
+        ui.line(
+            "This firmware will reset your lighting and some other keyboard settings to their \
+             defaults because it stores them differently.",
+        );
+    }
     if via_resets_layout {
         ui.line(
             "VIA will reset your key layout and macros because this firmware has a different build \

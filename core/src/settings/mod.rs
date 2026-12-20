@@ -5,6 +5,7 @@
 //! with a valid header and checksum.
 
 pub mod ch555;
+mod record;
 pub mod sh68f90a;
 
 use std::fmt;
@@ -17,6 +18,11 @@ use crate::image::{Format, ImageError};
 use crate::keyboard::Mcu;
 use crate::operation;
 use crate::protocol::Event;
+use record::Record;
+
+/// Magic bytes at the start of a slot header and the offset of its layout number.
+const SLOT_MAGIC: &[u8] = b"QE";
+const SLOT_LAYOUT: usize = 7;
 
 /// Settings read from a keyboard running QMK.
 pub struct SavedSettings {
@@ -51,7 +57,8 @@ pub fn back_up(host: &mut dyn Host, report: &mut dyn FnMut(Event)) -> Result<Sav
     }
 }
 
-/// Returns the firmware with the settings from `file` written into its store.
+/// Returns `firmware` with the settings from `file` written into its store. Fails if an
+/// embedded settings record shows the firmware will not load them.
 pub fn merge(firmware: &Firmware, file: &[u8]) -> Result<Firmware, SettingsError> {
     if !firmware.is_qmk() {
         return Err(SettingsError::StockFirmware);
@@ -70,7 +77,26 @@ pub fn merge(firmware: &Firmware, file: &[u8]) -> Result<Firmware, SettingsError
             Image::Sh68f90a(sh68f90a::merge(image, file)?)
         }
     };
+    let merged = contents(&image);
+    if Record::find(merged).is_some_and(|record| !record.loads_settings(merged)) {
+        return Err(SettingsError::Incompatible);
+    }
     Ok(firmware.with_image(image))
+}
+
+/// Returns whether firmware returned by `merge` will reset lighting and other
+/// keyboard-specific settings while keeping the rest. Always `false` if the firmware has no
+/// settings record.
+pub fn resets_keyboard_data(merged: &Firmware) -> bool {
+    let merged = contents(merged.image());
+    Record::find(merged).is_some_and(|record| record.resets_keyboard_data(merged))
+}
+
+fn contents(image: &Image) -> &[u8] {
+    match image {
+        Image::Ch555(image) => image.data(),
+        Image::Sh68f90a(image) => image.firmware(),
+    }
 }
 
 /// Returns whether VIA will reset the key layout and macros in these settings. VIA resets
@@ -107,6 +133,7 @@ pub enum SettingsError {
     TwoStores,
     OtherKeyboard,
     Overlap,
+    Incompatible,
 }
 
 impl fmt::Display for SettingsError {
@@ -122,6 +149,7 @@ impl fmt::Display for SettingsError {
                 f,
                 "The firmware does not leave enough room for these settings"
             ),
+            Self::Incompatible => write!(f, "The new firmware cannot load these settings"),
         }
     }
 }

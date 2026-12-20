@@ -33,6 +33,19 @@ impl Failure {
         Self::new(format!("{}: {error}", path.display()))
     }
 
+    /// Describes a failure to copy settings into the firmware. `option` is the command-line
+    /// option that requested it.
+    pub fn settings(path: &Path, error: &SettingsError, option: &str) -> Self {
+        let failure = Self::file(path, error);
+        match error {
+            SettingsError::Incompatible => failure.with_help(format!(
+                "Nothing was written to the keyboard. To flash anyway without these settings, run \
+                 the command again without {option}."
+            )),
+            _ => failure,
+        }
+    }
+
     fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help.push(help.into());
         self
