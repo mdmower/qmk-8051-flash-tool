@@ -17,7 +17,7 @@ for _ in $(seq 120); do
         echo "The app exited before its window opened." >&2
         exit 1
     fi
-    if xwininfo -name "QMK-8051 Flash Tool" 2>/dev/null | grep -q "IsViewable"; then
+    if [[ $(xwininfo -name "QMK-8051 Flash Tool" 2>/dev/null) == *IsViewable* ]]; then
         sleep 3
         import -window root "$out"
         kill -0 "$pid"
