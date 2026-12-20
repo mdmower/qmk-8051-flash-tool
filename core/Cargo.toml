@@ -1,0 +1,15 @@
+[package]
+name = "flash-core"
+description = "Keyboards, firmware images, and bootloader protocols for QMK-8051 Flash Tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+md-5 = "0.11"
+
+[dev-dependencies]
+sha2 = "0.11"

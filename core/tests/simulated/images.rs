@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use flash_core::image::ch555;
+use flash_core::image::sh68f90a::{self, FIRMWARE_SIZE, MARKER};
+use flash_core::{KEYBOARDS, Keyboard, UsbId};
+
+use crate::sim::sh68f90a::Sh68f90a;
+use crate::sim::{Chip, World, ch555::Ch555};
+
+pub fn keyboard(target: &str) -> &'static Keyboard {
+    KEYBOARDS
+        .iter()
+        .find(|keyboard| keyboard.target == target)
+        .unwrap()
+}
+
+/// Returns non-repeating data that never contains any opcode or descriptor the image checks
+/// look for.
+pub fn filler(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+            (state >> 24) as u8 | 0x80
+        })
+        .collect()
+}
+
+fn device_descriptor(id: UsbId) -> [u8; 18] {
+    let [vendor_low, vendor_high] = id.vendor.to_le_bytes();
+    let [product_low, product_high] = id.product.to_le_bytes();
+    [
+        0x12,
+        0x01,
+        0x10,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x40,
+        vendor_low,
+        vendor_high,
+        product_low,
+        product_high,
+        0x00,
+        0x01,
+        0x01,
+        0x02,
+        0x03,
+        0x01,
+    ]
+}
+
+fn put(flash: &mut [u8], address: usize, data: &[u8]) {
+    flash[address..address + data.len()].copy_from_slice(data);
+}
+
+pub fn ch555_qmk(id: UsbId, len: usize) -> Vec<u8> {
+    let mut image = filler(len, u32::from(id.product));
+    put(&mut image, 0, &[0x02, 0x01, 0x00]);
+    for vector in (0x0003..0x005C).step_by(8) {
+        put(&mut image, vector, &[0x02, 0x01, 0x00]);
+    }
+    put(&mut image, 0x0100, &[0xC2, 0x95, 0x12, 0xF4, 0x00]);
+    put(&mut image, 0x0200, &device_descriptor(id));
+    image
+}
+
+pub fn ch555_stock() -> Vec<u8> {
+    let mut flash = filler(ch555::FLASH_SIZE, 1);
+    put(&mut flash, 0, &[0x02, 0x14, 0x21]);
+    put(&mut flash, 0x10E0, &[0x45, 0x0C, 0x87, 0x76]);
+    flash[0x27C0..0x2800].fill(0);
+    put(&mut flash, 0x27C0, &[0xAA, 0x55, 0x33, 0xCC]);
+    put(
+        &mut flash,
+        0x7000,
+        &device_descriptor(keyboard("k580").stock_id),
+    );
+    flash[0xE280..0xF000].fill(0);
+    flash
+}
+
+pub fn sinowealth_bootloader() -> Vec<u8> {
+    let mut bootloader = filler(sh68f90a::FLASH_SIZE - FIRMWARE_SIZE, 2);
+    put(&mut bootloader, 0, &[0xC2, 0xAF, 0x75, 0x81, 0x70]);
+    let report = [
+        0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x06, 0x15, 0x00, 0x25, 0xFF, 0x19, 0x01,
+        0x29, 0x02, 0x75, 0x08, 0x96, 0x01, 0x08, 0xB1, 0x02, 0xC0,
+    ];
+    put(&mut bootloader, 0x098F, &report);
+    bootloader
+}
+
+pub fn sh68f90a_firmware(id: UsbId, len: usize) -> Vec<u8> {
+    let mut image = filler(len, u32::from(id.product));
+    image.resize(FIRMWARE_SIZE, 0);
+    put(&mut image, 0, &[0x02, 0x01, 0x00]);
+    put(
+        &mut image,
+        0x0100,
+        &[0xC2, 0xAF, 0x75, 0xF0, 0xA5, 0x74, 0x5A, 0x02, 0xFF, 0x00],
+    );
+    put(&mut image, 0x0200, &device_descriptor(id));
+    for address in (0x10F0..FIRMWARE_SIZE).step_by(0x2000) {
+        put(&mut image, address, &[0xA5; 24]);
+    }
+    assert!(len < MARKER);
+    image
+}
+
+pub fn intel_hex(data: &[u8]) -> Vec<u8> {
+    let mut text = String::new();
+    for (index, chunk) in data.chunks(16).enumerate() {
+        let [high, low] = ((index * 16) as u16).to_be_bytes();
+        let mut record = vec![chunk.len() as u8, high, low, 0];
+        record.extend_from_slice(chunk);
+        let sum = record.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+        record.push(sum.wrapping_neg());
+        text.push(':');
+        for byte in record {
+            text += &format!("{byte:02X}");
+        }
+        text.push('\n');
+    }
+    text += ":00000001FF\n";
+    text.into_bytes()
+}
+
+/// Checksum of the settings data, verified by QMK on load.
+pub fn settings_sum(data: &[u8]) -> u16 {
+    data.iter().fold(0, |sum, &byte| {
+        let doubled = u32::from(sum) * 2;
+        (doubled as u16 + (doubled >> 16) as u16).wrapping_add(byte.into())
+    })
+}
+
+pub fn put_settings_slot(firmware: &mut [u8], sectors: usize, slot: usize, sequence: u16) {
+    const STORE_END: usize = 0xEE00;
+    let len = sectors * 512;
+    let address = STORE_END - (2 - slot) * len;
+    let data = filler(len - 16, u32::from(sequence));
+    let mut header = [0; 16];
+    header[..2].copy_from_slice(b"QE");
+    header[2..4].copy_from_slice(&sequence.to_le_bytes());
+    header[4..6].copy_from_slice(&settings_sum(&data).to_le_bytes());
+    header[7..9].copy_from_slice(&0x0125_u16.to_le_bytes());
+    header[9] = sectors as u8;
+    header[6] = 0xFF - header.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+    header[15] = 0xA5;
+    put(firmware, address, &data);
+    put(firmware, address + len - 16, &header);
+}
+
+const UID: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x9A, 0xBC];
+
+pub fn ch555_chip(reads_after_jump: bool) -> Ch555 {
+    Ch555::new(ch555_stock(), reads_after_jump, UID)
+}
+
+pub fn ch555_running(image: &[u8], id: UsbId, reads_after_jump: bool) -> World {
+    let mut chip = ch555_chip(reads_after_jump);
+    chip.flash[..ch555::CODE_SIZE].fill(0);
+    put(&mut chip.flash, 0, image);
+    chip.firmware.push((image.to_vec(), id));
+    World::new(Chip::Ch555(chip))
+}
+
+pub fn sh68f90a_running(firmware: &[u8], id: UsbId) -> World {
+    let chip = Sh68f90a::new(firmware, id, &sinowealth_bootloader());
+    World::new(Chip::Sh68f90a(chip))
+}

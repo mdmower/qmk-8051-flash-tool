@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! OS- and UI-independent core of QMK-8051 Flash Tool: the keyboard table, image validation,
+//! bootloader protocols, and copying saved settings into a new image. All USB access and timing
+//! go through the `Host` trait, allowing tests to run the protocols against simulated
+//! keyboards.
+
+pub mod error;
+pub mod host;
+pub mod image;
+pub mod keyboard;
+pub mod protocol;
+pub mod settings;
+
+pub use error::{Cause, Error, KeyboardState};
+pub use host::{BulkDevice, HidChannel, HidDevice, Host, UsbDevice, UsbId};
+pub use keyboard::{KEYBOARDS, Keyboard, Mcu};
+pub use protocol::Event;

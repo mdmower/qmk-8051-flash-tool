@@ -34,6 +34,9 @@ jobs:
           rustup default stable
           rustc -vV
 
+      - name: Test the core
+        run: cargo test -p flash-core --locked
+
       - name: Build
         run: cargo build --release --locked
 
