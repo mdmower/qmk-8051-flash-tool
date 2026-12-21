@@ -76,11 +76,17 @@ pub fn flash(
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let mut attempts_left = ATTEMPTS;
+    let mut keyboard = KeyboardState::Unchanged;
     loop {
-        let error = match flash_once(host, firmware, report) {
+        let mut error = match flash_once(host, firmware, report) {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
+        // A retry that fails before writing leaves the keyboard in the previous attempt's state.
+        if error.keyboard == KeyboardState::Unchanged {
+            error.keyboard = keyboard;
+        }
+        keyboard = error.keyboard;
         attempts_left -= 1;
         let is_erased = matches!(
             error.keyboard,

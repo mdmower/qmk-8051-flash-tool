@@ -73,6 +73,26 @@ fn retries_a_failed_flash_twice() {
     assert_eq!(result.unwrap_err().keyboard, KeyboardState::NeedsFlash);
 }
 
+/// The second and third attempts fail before erasing, so the keyboard still needs the flash started
+/// by the first attempt.
+#[test]
+fn keeps_the_state_of_an_earlier_attempt() {
+    let world = k580_in_bootloader();
+    let mut retries = 0;
+    let mut report = |event| match event {
+        Event::Erasing => world.fail_at(10, Fault::During),
+        Event::Retrying { .. } => {
+            retries += 1;
+            world.replug();
+            world.fail_at(0, Fault::Before);
+        }
+        _ => {}
+    };
+    let result = operation::flash(&mut world.clone(), &k580_firmware(), &mut report);
+    assert_eq!(result.unwrap_err().keyboard, KeyboardState::NeedsFlash);
+    assert_eq!(retries, 2);
+}
+
 #[test]
 fn does_not_retry_with_another_keyboard() {
     let id = keyboard("k580").qmk_id;
