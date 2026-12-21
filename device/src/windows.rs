@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Device access through cfgmgr32 and hid.dll, requiring no extra driver or administrator
-//! rights.
+//! Device access via cfgmgr32 and hid.dll (no extra driver or administrator rights required), and
+//! via libusb0.dll for the WCH bootloader (requires the libusb-win32 driver).
 
 use std::io;
 use std::iter;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use flash_core::protocol::{evision, sinowealth};
-use flash_core::{HidChannel, HidDevice, UsbDevice, UsbId};
+use flash_core::{BulkDevice, HidChannel, HidDevice, UsbDevice, UsbId};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_DRP_LOCATION_INFORMATION, CM_DRP_LOCATION_PATHS, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
-    CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Child,
-    CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW,
-    CM_Get_Device_IDW, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
-    CM_Get_Sibling, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_SUCCESS,
-    MAX_DEVICE_ID_LEN,
+    CM_DRP_LOCATION_INFORMATION, CM_DRP_LOCATION_PATHS, CM_DRP_SERVICE,
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_GETIDLIST_FILTER_ENUMERATOR,
+    CM_GETIDLIST_FILTER_PRESENT, CM_Get_Child, CM_Get_DevNode_Registry_PropertyW,
+    CM_Get_DevNode_Status, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_Get_Device_IDW,
+    CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CM_Get_Sibling,
+    CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_SUCCESS, DN_HAS_PROBLEM,
+    DN_STARTED, MAX_DEVICE_ID_LEN,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HIDP_CAPS, HidD_FreePreparsedData, HidD_GetHidGuid, HidD_GetPreparsedData, HidP_GetCaps,
@@ -147,8 +149,26 @@ fn node_strings(node: u32, property: u32) -> Vec<String> {
     strings(&buffer[..len as usize / 2])
 }
 
-pub fn port(info: &nusb::DeviceInfo) -> Option<String> {
-    location(info.instance_id().to_str()?)
+/// Returns the status flags and problem code for a device node.
+fn node_status(node: u32) -> (u32, u32) {
+    let (mut status, mut problem) = (0, 0);
+    // SAFETY: both pointers are valid for writes.
+    let result = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) };
+    if result != CR_SUCCESS {
+        return (0, 0);
+    }
+    (status, problem)
+}
+
+/// Returns the device node for `device`, or `None` if it is not connected.
+fn find_node(device: &UsbDevice) -> Option<u32> {
+    instance_ids()
+        .iter()
+        .find(|instance| {
+            usb_id(instance) == Some(device.id)
+                && location(instance).as_deref() == Some(device.port.as_str())
+        })
+        .and_then(|instance| locate(instance))
 }
 
 /// Returns all device nodes below `node`.
@@ -213,14 +233,7 @@ fn hid_path(instance: &str) -> Option<String> {
 /// separate collections.
 pub fn open_hid(device: &UsbDevice, channel: HidChannel) -> io::Result<Box<dyn HidDevice>> {
     let not_found = |text| io::Error::new(io::ErrorKind::NotFound, text);
-    let node = instance_ids()
-        .iter()
-        .find(|instance| {
-            usb_id(instance) == Some(device.id)
-                && location(instance).as_deref() == Some(device.port.as_str())
-        })
-        .and_then(|instance| locate(instance))
-        .ok_or_else(|| not_found("the keyboard was disconnected"))?;
+    let node = find_node(device).ok_or_else(|| not_found("the keyboard was disconnected"))?;
     let mut collections = Vec::new();
     for instance in descendants(node).into_iter().filter_map(instance_id) {
         let Some(path) = hid_path(&instance) else {
@@ -249,6 +262,59 @@ pub fn open_hid(device: &UsbDevice, channel: HidChannel) -> io::Result<Box<dyn H
         ));
     }
     Ok(Box::new(Collections(collections)))
+}
+
+/// Opens the WCH bootloader. Waits up to `timeout` for Windows to start the libusb-win32 driver,
+/// but fails immediately if a different driver is bound, since Windows will not switch drivers on
+/// its own.
+pub fn open_bulk(device: &UsbDevice, timeout: Duration) -> io::Result<Box<dyn BulkDevice>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let error = match find_node(device) {
+            None => io::Error::new(io::ErrorKind::NotFound, "the keyboard was disconnected"),
+            Some(node) => {
+                let service = node_strings(node, CM_DRP_SERVICE).into_iter().next();
+                let (status, problem) = node_status(node);
+                match service {
+                    Some(service) if service.eq_ignore_ascii_case("libusb0") => {
+                        if status & DN_HAS_PROBLEM != 0 {
+                            io::Error::other(format!(
+                                "libusb-win32 could not start the WCH bootloader (problem code \
+                                 {problem})"
+                            ))
+                        } else if status & DN_STARTED != 0
+                            && let Some(bulk) = crate::libusb0::open(device.id)?
+                        {
+                            return Ok(bulk);
+                        } else {
+                            // libusb0.dll only lists a device after the driver starts it.
+                            io::Error::other(
+                                "the WCH bootloader uses libusb-win32, but libusb0.dll does not \
+                                 list it",
+                            )
+                        }
+                    }
+                    Some(service) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "the WCH bootloader uses the {service} driver instead of \
+                                 libusb-win32"
+                            ),
+                        ));
+                    }
+                    None => io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the WCH bootloader has no driver",
+                    ),
+                }
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+        thread::sleep(crate::OPEN_INTERVAL);
+    }
 }
 
 fn uses_collection(

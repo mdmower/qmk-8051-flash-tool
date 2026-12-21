@@ -7,8 +7,11 @@ use crate::host::{UsbDevice, UsbId};
 
 const UDEV_HELP: &str = "Install the udev rules so you can access the keyboard: \
     https://github.com/mdmower/qmk-8051#prerequisites";
-const WINUSB_HELP: &str = "Install the driver with Zadig: \
+const DRIVER_HELP: &str = "Install the libusb-win32 driver with Zadig: \
     https://github.com/mdmower/qmk-8051/blob/mcs51/docs/wch_isp_bootloader.md";
+const RUNTIME_HELP: &str = "libusb0.dll needs the Microsoft Visual C++ Redistributable. \
+    Install the version for your PC (x64 or ARM64): \
+    https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist";
 
 #[derive(Debug)]
 pub enum Cause {
@@ -46,8 +49,15 @@ impl Cause {
             Self::NoKeyboard => Some("If the keyboard has a wireless mode switch, set it to OFF."),
             Self::InBootloader => Some("Unplug the keyboard, plug it back in, and try again."),
             Self::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(UDEV_HELP),
+            Self::Usb(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<MissingDll>()) =>
+            {
+                Some(RUNTIME_HELP)
+            }
             Self::Usb(error) if cfg!(windows) && error.kind() == io::ErrorKind::Unsupported => {
-                Some(WINUSB_HELP)
+                Some(DRIVER_HELP)
             }
             _ => None,
         }
@@ -102,6 +112,19 @@ impl fmt::Display for Cause {
         }
     }
 }
+
+/// Error inside the `io::Error` returned by `Host::open_bulk` when a driver DLL or one of its
+/// dependencies is missing on Windows.
+#[derive(Debug)]
+pub struct MissingDll(pub String);
+
+impl fmt::Display for MissingDll {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for MissingDll {}
 
 /// Keyboard state after a failed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

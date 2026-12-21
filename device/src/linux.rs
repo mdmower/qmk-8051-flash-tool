@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flash_core::protocol::sinowealth;
-use flash_core::{HidChannel, HidDevice, UsbDevice, UsbId};
+use flash_core::{BulkDevice, HidChannel, HidDevice, UsbDevice, UsbId};
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient};
 use nusb::{Interface, MaybeFuture};
 
@@ -59,6 +59,10 @@ pub fn open_hid(device: &UsbDevice, channel: HidChannel) -> io::Result<Box<dyn H
         }
     }
     Err(no_channel())
+}
+
+pub fn open_bulk(device: &UsbDevice, timeout: Duration) -> io::Result<Box<dyn BulkDevice>> {
+    crate::retry(timeout, || bulk::open(device))
 }
 
 fn no_channel() -> io::Error {

@@ -19,7 +19,7 @@ pub mod release;
 pub mod settings;
 
 pub use connected::{Connected, Running};
-pub use error::{Cause, Error, KeyboardState};
+pub use error::{Cause, Error, KeyboardState, MissingDll};
 pub use firmware::Firmware;
 pub use host::{BulkDevice, HidChannel, HidDevice, Host, UsbDevice, UsbId};
 pub use keyboard::{KEYBOARDS, Keyboard, Mcu};

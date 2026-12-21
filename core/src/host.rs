@@ -65,7 +65,9 @@ pub trait Host {
         channel: HidChannel,
     ) -> io::Result<Box<dyn HidDevice>>;
 
-    /// Opens the WCH bootloader's bulk endpoints. Waits like `open_hid`.
+    /// Opens the WCH bootloader's bulk endpoints. Waits a few seconds if the OS is not yet ready
+    /// for a newly connected device, but fails immediately if waiting will not help (for example,
+    /// if Windows bound a different driver).
     fn open_bulk(&mut self, device: &UsbDevice) -> io::Result<Box<dyn BulkDevice>>;
 
     /// Returns the elapsed time since a fixed point in the past.

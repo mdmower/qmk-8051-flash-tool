@@ -2,9 +2,12 @@
 
 //! Implements `flash-core`'s `Host` trait for real keyboards on Linux and Windows.
 
+#[cfg(target_os = "linux")]
 mod bulk;
 #[cfg(target_os = "linux")]
 mod descriptor;
+#[cfg(windows)]
+mod libusb0;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod os;
@@ -21,7 +24,7 @@ use flash_core::{BulkDevice, HidChannel, HidDevice, Host, UsbDevice};
 /// How long to wait for the OS to make a newly connected device usable. Windows takes several
 /// seconds the first time it sees a USB ID.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-const OPEN_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const OPEN_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct UsbHost {
     start: Instant,
@@ -63,7 +66,7 @@ impl Host for UsbHost {
     }
 
     fn open_bulk(&mut self, device: &UsbDevice) -> io::Result<Box<dyn BulkDevice>> {
-        retry(self.open_timeout, || bulk::open(device))
+        os::open_bulk(device, self.open_timeout)
     }
 
     fn now(&self) -> Duration {
@@ -77,7 +80,10 @@ impl Host for UsbHost {
 
 /// Retries `open` until it succeeds or the timeout expires, returning the last error on
 /// failure.
-fn retry<T>(timeout: Duration, mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry<T>(
+    timeout: Duration,
+    mut open: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let deadline = Instant::now() + timeout;
     loop {
         match open() {

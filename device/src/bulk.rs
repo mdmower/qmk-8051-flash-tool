@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! WCH bootloader bulk endpoints. On Windows, these require the WinUSB driver.
+//! WCH bootloader bulk endpoints via usbfs.
 
 use std::io;
 use std::time::Duration;
@@ -20,18 +20,7 @@ struct BulkEndpoints {
 }
 
 pub fn open(device: &UsbDevice) -> io::Result<Box<dyn BulkDevice>> {
-    let info = find(device)?;
-    #[cfg(windows)]
-    if !info
-        .driver()
-        .is_some_and(|driver| driver.eq_ignore_ascii_case("WinUSB"))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the WCH bootloader's WinUSB driver is not installed",
-        ));
-    }
-    let interface = info.open().wait()?.claim_interface(0).wait()?;
+    let interface = find(device)?.open().wait()?.claim_interface(0).wait()?;
     let descriptor = interface
         .descriptor()
         .ok_or_else(|| io::Error::other("the bootloader's USB interface has no descriptor"))?;
