@@ -1,0 +1,60 @@
+# Allow non-root access to the Redragon keyboard hidraw nodes used by QMK-8051 Flash Tool and VIA. Installed in
+# /etc/udev/rules.d by QMK-8051 Flash Tool. Each rule grants access to the plugdev group and, via the uaccess tag, to
+# the active local session user. The 70- prefix ensures uaccess is set before 73-seat-late.rules.
+#
+# The rules match the DEVPATH of the node, for example .../1-2.2:1.1/0003:320F:5000.000F/hidraw/hidraw14. In this
+# DEVPATH, ":1.1" is configuration 1, interface 1, so a rule can grant a single USB interface. The DEVPATH has the USB
+# IDs in upper-case hex.
+
+# Keyboards with an Evision CH555-family MCU: K551RGB-1, K552RGB-2, K556RGB, K580 RGB, K582RGB, and K589RGB. Flashing
+# QMK on these boards uses the WCH ISP bootloader, which also requires 70-wch-isp.rules.
+
+# Stock firmware (320f:5000), interface 1 only. The Evision vendor collection on interface 1 (usage page 0xFF1C, usage
+# 0x92) handles flash dump and bootloader entry commands. Because interface 1 also sends the NKRO keyboard report
+# (report ID 1), any process with access to this node can read keystrokes. Interface 0 (boot keyboard) stays root-only.
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:320F:5000.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# Evision OEM bootloader (0c45:7687). The bootloader does not send keystrokes, so the rule grants every hidraw node of
+# the device.
+KERNEL=="hidraw*", DEVPATH=="*/0003:0C45:7687.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# QMK firmware on the K551, K552, K556, K580, K582, and K589 (interface 1 only). Each product ID matches the model
+# number (e.g., 5244:0580 for the K580). Interface 1 is raw HID (usage page 0xFF60, usage 0x61), used by VIA, and by
+# flash tools for reading flash; it does not send keystrokes. Interface 0 (boot keyboard) and interface 2 (NKRO and
+# media keys) remain root-only.
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0551.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0552.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0556.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0580.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0582.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0589.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# Keyboards with a Sinowealth SH68F90A MCU (K668, K686 Pro, K689, K689 Pro, and K761 Pro). Flashing uses the Sinowealth
+# ISP bootloader, so 70-sinowealth-isp.rules must also be installed.
+
+# Stock firmware, interface 1 only: K668 (258a:0049); K686 Pro, K689, and K689 Pro (258a:010c); and K761 Pro
+# (258a:019d). QMK-8051 Flash Tool sends feature report 05 75 here to reboot the keyboard into the ISP bootloader.
+# Because interface 1 also carries NKRO keyboard and mouse reports, any process with access to this node can read
+# keystrokes. Interface 0 (boot keyboard) stays root-only. Other keyboards share these USB IDs and will get the same
+# access on interface 1.
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:258A:0049.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:258A:010C.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:258A:019D.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# QMK firmware on the K668 (5244:0668), K686 Pro (5244:1686), K689 (5244:0689), K689 Pro (5244:1689), and K761 Pro
+# (5244:1761), interface 1. VIA-enabled builds expose this raw HID interface (usage page 0xFF60, usage 0x61); it does
+# not carry keystrokes.
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0668.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:1686.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:0689.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:1689.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:5244:1761.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# QMK firmware, interface 0: K668 (5244:0668), K686 Pro (5244:1686), K689 (5244:0689), K689 Pro (5244:1689), and K761
+# Pro (5244:1761). This is the keyboard interface, so any process with access to this node can read keystrokes. It also
+# handles feature report 05 75, which QMK-8051 Flash Tool sends to reboot the keyboard into the ISP bootloader.
+KERNEL=="hidraw*", DEVPATH=="*:1.0/0003:5244:0668.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.0/0003:5244:1686.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.0/0003:5244:0689.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.0/0003:5244:1689.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+KERNEL=="hidraw*", DEVPATH=="*:1.0/0003:5244:1761.*", MODE="0660", GROUP="plugdev", TAG+="uaccess"

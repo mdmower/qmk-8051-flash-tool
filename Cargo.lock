@@ -1268,6 +1268,7 @@ dependencies = [
  "flash-core",
  "libc",
  "nusb",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

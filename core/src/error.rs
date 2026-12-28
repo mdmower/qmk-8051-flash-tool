@@ -16,6 +16,9 @@ const RUNTIME_HELP: &str = "libusb0.dll needs the Microsoft Visual C++ Redistrib
 #[derive(Debug)]
 pub enum Cause {
     NoKeyboard,
+    /// Linux only: some of the app's udev rules are missing, either because they were never
+    /// installed or because the installed rules are outdated.
+    MissingUdevRules,
     NotFound(Vec<UsbId>),
     SeveralFound(Vec<UsbDevice>),
     DidNotAppear(UsbId),
@@ -48,6 +51,7 @@ impl Cause {
         match self {
             Self::NoKeyboard => Some("If the keyboard has a wireless mode switch, set it to OFF."),
             Self::InBootloader => Some("Unplug the keyboard, plug it back in, and try again."),
+            Self::MissingUdevRules => Some(UDEV_HELP),
             Self::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(UDEV_HELP),
             Self::Usb(error)
                 if error
@@ -74,6 +78,7 @@ impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoKeyboard => write!(f, "No supported keyboard found"),
+            Self::MissingUdevRules => write!(f, "The udev rules are missing or out of date"),
             Self::NotFound(ids) => {
                 let ids: Vec<_> = ids.iter().map(UsbId::to_string).collect();
                 write!(f, "No keyboard found ({})", ids.join(", "))

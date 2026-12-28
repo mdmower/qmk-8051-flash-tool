@@ -16,7 +16,11 @@ use flash_core::{Cause, Connected, Running};
 use rfd::FileDialog;
 
 use crate::job::{Action, Settings, Stop};
+#[cfg(target_os = "linux")]
+use crate::state::Notice;
 use crate::state::{Closing, Run, State};
+#[cfg(target_os = "linux")]
+use flash_device::udev::{self, InstallError};
 
 pub const SIZE: Vec2 = vec2(620.0, 440.0);
 const DETAILS_HEIGHT: f32 = 200.0;
@@ -27,6 +31,8 @@ const FLASH_BUTTON_WIDTH: f32 = 170.0;
 pub struct Window {
     pub state: State,
     dialog: Option<Receiver<Option<Choice>>>,
+    #[cfg(target_os = "linux")]
+    rules_install: Option<Receiver<Result<(), InstallError>>>,
     shows_details: bool,
     asks_to_close: bool,
     closes_anyway: bool,
@@ -57,6 +63,8 @@ impl eframe::App for Window {
             Some(Err(TryRecvError::Disconnected)) => self.dialog = None,
             Some(Err(TryRecvError::Empty)) | None => {}
         }
+        #[cfg(target_os = "linux")]
+        self.poll_rules_install();
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -94,6 +102,8 @@ impl Window {
         Self {
             state,
             dialog: None,
+            #[cfg(target_os = "linux")]
+            rules_install: None,
             shows_details: false,
             asks_to_close: false,
             closes_anyway: false,
@@ -125,6 +135,34 @@ impl Window {
             ctx.request_repaint();
         });
         self.dialog = Some(receiver);
+    }
+
+    /// Installs the udev rules on a background thread because `pkexec` blocks until the password
+    /// dialog closes.
+    #[cfg(target_os = "linux")]
+    fn install_rules(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(udev::install());
+            ctx.request_repaint();
+        });
+        self.rules_install = Some(receiver);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_rules_install(&mut self) {
+        let result = match self.rules_install.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => result,
+            Some(Err(TryRecvError::Disconnected)) => Err(InstallError::Canceled),
+            Some(Err(TryRecvError::Empty)) | None => return,
+        };
+        self.rules_install = None;
+        if let Err(InstallError::Failed(reason)) = result {
+            self.state.details.push(reason.clone());
+            self.state.error = Some(rules_notice(reason));
+        }
+        self.state.set_rules_missing(!udev::missing().is_empty());
     }
 
     fn keyboard(&mut self, ui: &mut Ui) {
@@ -361,6 +399,15 @@ impl Window {
                 {
                     self.state.flash();
                 }
+                #[cfg(target_os = "linux")]
+                if self.state.rules_missing() {
+                    let install = Button::new("Install udev rules...")
+                        .min_size(vec2(FLASH_BUTTON_WIDTH, button_size(ui).y));
+                    let can_install = is_idle && self.rules_install.is_none();
+                    if ui.add_enabled(can_install, install).clicked() {
+                        self.install_rules(ui.ctx());
+                    }
+                }
             });
         });
     }
@@ -452,15 +499,20 @@ impl Window {
                 Closing::Blocked => {
                     let text = "The keyboard's flash memory is in use. Wait for this step to finish \
                                 before closing the window.";
-                    if notice(ctx, "Can't close yet", text) {
+                    if notice(ctx, "Can't close yet", text, None) {
                         self.asks_to_close = false;
                     }
                 }
             }
         } else if let Some(error) = &self.state.error
-            && notice(ctx, "Couldn't save file", error)
+            && notice(ctx, error.title, &error.text, error.command.as_deref())
         {
             self.state.error = None;
+            // The user may have installed the rules in a terminal while the notice was open.
+            #[cfg(target_os = "linux")]
+            if self.state.rules_missing() {
+                self.state.set_rules_missing(!udev::missing().is_empty());
+            }
         }
     }
 }
@@ -631,10 +683,30 @@ fn question(
     })
 }
 
-/// Shows a modal notice. Returns whether the user dismissed it.
-fn notice(ctx: &egui::Context, title: &str, text: &str) -> bool {
-    modal(ctx, title, &[text], |ui| {
-        ui.add_sized(button_size(ui), Button::new("OK")).clicked()
+/// Shows a modal notice and returns `true` if the user dismissed it. If `command` is `Some`,
+/// displays it in a read-only text box with a copy button.
+fn notice(ctx: &egui::Context, title: &str, text: &str, command: Option<&str>) -> bool {
+    modal_with(ctx, title, |ui| {
+        ui.label(text);
+        if let Some(mut command) = command {
+            ui.add(
+                TextEdit::singleline(&mut command)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            );
+        }
+        ui.add_space(4.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let ok = ui.add_sized(button_size(ui), Button::new("OK")).clicked();
+            let copy = Button::new("Copy command").min_size(button_size(ui));
+            if let Some(command) = command
+                && ui.add(copy).clicked()
+            {
+                ui.ctx().copy_text(command.to_owned());
+            }
+            ok
+        })
+        .inner
     })
 }
 
@@ -645,6 +717,18 @@ fn modal<T>(
     text: &[impl AsRef<str>],
     buttons: impl FnOnce(&mut Ui) -> T,
 ) -> T {
+    modal_with(ctx, title, |ui| {
+        for text in text {
+            ui.label(text.as_ref());
+        }
+        ui.add_space(4.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), buttons)
+            .inner
+    })
+}
+
+/// Draws a modal with `title` as the heading and `contents` below it.
+fn modal_with<T>(ctx: &egui::Context, title: &str, contents: impl FnOnce(&mut Ui) -> T) -> T {
     let frame = Frame::popup(&ctx.global_style()).inner_margin(20);
     Modal::new(Id::unique("modal"))
         .frame(frame)
@@ -652,12 +736,25 @@ fn modal<T>(
             ui.set_width(SIZE.x * 0.7);
             ui.spacing_mut().item_spacing.y = 12.0;
             ui.heading(title);
-            for text in text {
-                ui.label(text.as_ref());
-            }
-            ui.add_space(4.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), buttons)
-                .inner
+            contents(ui)
         })
         .inner
+}
+
+/// Builds the notice shown when `pkexec` fails to install the udev rules, including the `sudo`
+/// command to run `install-udev-rules` from a terminal.
+#[cfg(target_os = "linux")]
+fn rules_notice(reason: String) -> Notice {
+    let run = "To install the rules, open a terminal to the directory with this application and \
+               run the below command. After rules are installed, click OK in this dialog and the \
+               application will recheck the rule installation status.";
+    Notice {
+        title: "Couldn't install the udev rules",
+        text: format!("{reason}\n\n{run}"),
+        command: Some(format!(
+            "sudo ./{} {}",
+            env!("CARGO_PKG_NAME"),
+            udev::COMMAND
+        )),
+    }
 }

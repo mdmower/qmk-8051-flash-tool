@@ -54,6 +54,10 @@ enum Command {
     /// If the keyboard is running stock firmware, a backup is saved to the current folder
     /// first.
     Flash(FlashArgs),
+    /// Install udev rules for keyboard access
+    #[cfg(target_os = "linux")]
+    #[command(name = flash_device::udev::COMMAND)]
+    InstallUdevRules,
 }
 
 #[derive(Args)]
@@ -134,12 +138,14 @@ fn run(command: Command) -> Result<(), Failure> {
         }
         Command::Check { file } => commands::check(&file, &mut Screen::new(None)),
         Command::Backup { file, log } => {
+            require_udev_rules()?;
             let log = log.open()?;
             with_log(&mut usb, log.clone(), |host| {
                 commands::back_up(host, &file, &mut Screen::new(log))
             })
         }
         Command::Flash(args) => {
+            require_udev_rules()?;
             let log = args.log.open()?;
             let options = FlashOptions {
                 file: args.file,
@@ -154,7 +160,23 @@ fn run(command: Command) -> Result<(), Failure> {
                 commands::flash(host, &options, &mut Screen::new(log))
             })
         }
+        #[cfg(target_os = "linux")]
+        Command::InstallUdevRules => flash_device::udev::run_subcommand().map_err(Failure::new),
     }
+}
+
+/// Checks for missing udev rules before opening any device. On a first-time CH555 install, the WCH
+/// bootloader only appears after the stock firmware is replaced, so hitting a missing rule then
+/// would abort the install halfway through.
+fn require_udev_rules() -> Result<(), Failure> {
+    #[cfg(target_os = "linux")]
+    if !flash_device::udev::missing().is_empty() {
+        let mut failure = Failure::from(flash_core::Cause::MissingUdevRules);
+        let command = format!("{} {}", env!("CARGO_PKG_NAME"), flash_device::udev::COMMAND);
+        failure.help = vec![format!("To install them, run:\n  {command}")];
+        return Err(failure);
+    }
+    Ok(())
 }
 
 fn with_log<T>(host: &mut dyn Host, log: Option<Log>, run: impl FnOnce(&mut dyn Host) -> T) -> T {

@@ -23,6 +23,13 @@ use worker::Worker;
 const APP_NAME: &str = "QMK-8051 Flash Tool";
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == flash_device::udev::COMMAND)
+    {
+        install_udev_rules();
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(window::SIZE)
@@ -43,12 +50,29 @@ fn main() -> eframe::Result {
                 },
                 move || ctx.request_repaint(),
             );
-            Ok(Box::new(Window::new(State::new(
-                worker,
-                saved_files_folder(),
-            ))))
+            let mut state = State::new(worker, saved_files_folder());
+            state.set_rules_missing(rules_missing());
+            Ok(Box::new(Window::new(state)))
         }),
     )
+}
+
+/// Runs the `install-udev-rules` subcommand. The GUI invokes this through `pkexec` to install the
+/// rules as root.
+#[cfg(target_os = "linux")]
+fn install_udev_rules() -> ! {
+    if let Err(error) = flash_device::udev::run_subcommand() {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+fn rules_missing() -> bool {
+    #[cfg(target_os = "linux")]
+    return !flash_device::udev::missing().is_empty();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 fn saved_files_folder() -> PathBuf {

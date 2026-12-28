@@ -1,0 +1,7 @@
+# Allow non-root access to the Sinowealth ISP bootloader USB device node (0603:1020), which QMK-8051 Flash Tool opens to
+# back up and flash SH68F90A keyboards. Installed in /etc/udev/rules.d by QMK-8051 Flash Tool. The rule grants access to
+# the plugdev group and, via the uaccess tag, to the active local session user. The 70- prefix ensures uaccess is set
+# before 73-seat-late.rules.
+#
+# The bootloader does not have a hidraw node, so the rule grants only the USB device node.
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0603", ATTRS{idProduct}=="1020", MODE="0660", GROUP="plugdev", TAG+="uaccess"

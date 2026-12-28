@@ -34,7 +34,16 @@ pub struct State {
     /// Summary of events since the app started.
     pub details: Vec<String>,
     /// Error unrelated to a job.
-    pub error: Option<String>,
+    pub error: Option<Notice>,
+    /// Whether any required udev rules are missing.
+    rules_missing: bool,
+}
+
+pub struct Notice {
+    pub title: &'static str,
+    pub text: String,
+    /// Shell command for the user to copy into a terminal.
+    pub command: Option<String>,
 }
 
 pub struct OpenFile {
@@ -70,6 +79,29 @@ impl State {
             run: None,
             details: vec![crate::version()],
             error: None,
+            rules_missing: false,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn rules_missing(&self) -> bool {
+        self.rules_missing
+    }
+
+    /// Updates whether udev rules are missing. Once they are installed, rechecks whether the
+    /// keyboard can keep its settings, since the earlier check could not open the device.
+    pub fn set_rules_missing(&mut self, missing: bool) {
+        if missing == self.rules_missing {
+            return;
+        }
+        self.rules_missing = missing;
+        if missing {
+            self.details.push(Cause::MissingUdevRules.to_string());
+        } else {
+            self.details.push("udev rules installed".to_owned());
+            self.settings.can_keep = None;
+            self.settings.is_checking = false;
+            self.check_settings_support();
         }
     }
 
@@ -261,6 +293,7 @@ impl State {
 
     fn check_settings_support(&mut self) {
         if self.offers_settings()
+            && !self.rules_missing
             && self.settings.can_keep.is_none()
             && !self.settings.is_checking
             && let Some(keyboard) = self.keyboard()
@@ -272,6 +305,9 @@ impl State {
 
     /// Returns why the keyboard can't be flashed yet.
     pub fn flash_blocker(&self) -> Option<String> {
+        if self.rules_missing {
+            return Some(Cause::MissingUdevRules.to_string());
+        }
         let keyboard = match self.connected_keyboard() {
             Ok(keyboard) => keyboard,
             Err(reason) => return Some(reason),
@@ -297,6 +333,9 @@ impl State {
 
     /// Returns why the keyboard can't be backed up.
     pub fn back_up_blocker(&self) -> Option<String> {
+        if self.rules_missing {
+            return Some(Cause::MissingUdevRules.to_string());
+        }
         match self.connected_keyboard() {
             Ok(keyboard) if keyboard.running.is_bootloader() => {
                 Some(Cause::InBootloader.to_string())
@@ -422,7 +461,11 @@ impl State {
 
     fn write(&mut self, path: &Path, data: &[u8]) {
         if let Err(error) = fs::write(path, data) {
-            self.error = Some(format!("{}: {error}", path.display()));
+            self.error = Some(Notice {
+                title: "Couldn't save file",
+                text: format!("{}: {error}", path.display()),
+                command: None,
+            });
         }
     }
 

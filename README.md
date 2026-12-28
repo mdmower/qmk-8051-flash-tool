@@ -25,6 +25,7 @@ settings during QMK updates if your keyboard supports it.
 | `check FILE` | Shows which keyboard a firmware file is for |
 | `backup FILE` | Saves a copy of the keyboard's flash memory |
 | `flash FILE` | Installs, updates, or restores firmware |
+| `install-udev-rules` | Installs udev rules for keyboard access (Linux only) |
 
 `FILE` can be a release zip, a firmware image, or a backup. When flashing from a release zip, pass `--keymap` to pick
 the keymap you want:

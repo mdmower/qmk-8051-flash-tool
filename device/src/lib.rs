@@ -14,6 +14,8 @@ mod os;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
+#[cfg(target_os = "linux")]
+pub mod udev;
 
 use std::io;
 use std::thread;

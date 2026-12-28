@@ -1,0 +1,7 @@
+# Allow non-root access to the CH555 ISP bootloader USB device node (4348:55e0), which QMK-8051 Flash Tool opens to
+# flash CH555 keyboards. Installed in /etc/udev/rules.d by QMK-8051 Flash Tool. The rule grants access to the plugdev
+# group and, via the uaccess tag, to the active local session user. The 70- prefix ensures uaccess is set before
+# 73-seat-late.rules.
+#
+# The bootloader does not have a HID interface, so the rule matches only the USB device.
+SUBSYSTEM=="usb", ATTR{idVendor}=="4348", ATTR{idProduct}=="55e0", MODE="0660", GROUP="plugdev", TAG+="uaccess"

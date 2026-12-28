@@ -17,7 +17,7 @@ use flash_core::{Connected, Event, Firmware, UsbDevice, UsbId, connected};
 use tempfile::TempDir;
 
 use crate::job::{self, BackUp, Cancel, Flash, Job, Monitor, Settings, Stage, Stop};
-use crate::state::{Closing, State};
+use crate::state::{Closing, Notice, State};
 use crate::window::{Choice, Window};
 use crate::worker::{Message, Worker};
 use images::{
@@ -671,4 +671,59 @@ fn shows_why_a_file_cannot_be_opened() {
     window.open("image.bin", &filler(0x3000, 9));
     assert!(window.shows("This file is not firmware for a supported keyboard"));
     assert!(!window.is_enabled("Flash"));
+}
+
+#[test]
+fn waits_for_the_udev_rules() {
+    let mut window = TestWindow::new(k580_with_stock_firmware);
+    window.harness.state_mut().state.set_rules_missing(true);
+    window.harness.run_steps(3);
+    assert!(window.shows("The udev rules are missing or out of date"));
+    assert!(!window.is_enabled("Back up"));
+    if cfg!(target_os = "linux") {
+        assert!(window.is_enabled("Install udev rules..."));
+    }
+    window.open("image.bin", &k580_image());
+    window.select("Keyboard", "Redragon K580RGB Vata");
+    assert!(!window.is_enabled("Install QMK"));
+
+    window.harness.state_mut().state.set_rules_missing(false);
+    window.harness.run_steps(3);
+    assert!(window.is_enabled("Back up"));
+    assert!(window.is_enabled("Install QMK"));
+    assert!(!window.shows("Install udev rules..."));
+}
+
+#[test]
+fn shows_a_command_to_copy() {
+    let mut window = TestWindow::new(k580_with_qmk);
+    window.harness.state_mut().state.error = Some(Notice {
+        title: "Couldn't install the udev rules",
+        text: "pkexec is not installed".to_owned(),
+        command: Some("sudo true".to_owned()),
+    });
+    window.harness.run_steps(3);
+    assert!(window.shows("pkexec is not installed"));
+    let command = window.harness.query_all_by_value("sudo true");
+    assert!(command.count() > 0);
+    window.harness.get_by_label("Copy command").click();
+    window.harness.step();
+    let commands = &window.harness.output().platform_output.commands;
+    assert!(commands.contains(&OutputCommand::CopyText("sudo true".to_owned())));
+    window.click("OK");
+    assert!(!window.shows("pkexec is not installed"));
+}
+
+#[test]
+fn checks_settings_once_the_udev_rules_are_installed() {
+    let image = k668_image("2026-12-19");
+    let for_world = image.clone();
+    let mut window = TestWindow::new(move || k668_with_settings(&for_world));
+    window.harness.state_mut().state.set_rules_missing(true);
+    window.open("image.bin", &image);
+    assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+
+    window.harness.state_mut().state.set_rules_missing(false);
+    window.wait_until(|state| state.flash_blocker().is_none());
+    assert_eq!(window.harness.state().state.settings(), Settings::Keep);
 }
