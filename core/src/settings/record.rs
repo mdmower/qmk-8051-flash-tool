@@ -7,9 +7,10 @@
 use super::{SLOT_LAYOUT, SLOT_MAGIC};
 use crate::image::find;
 
-/// Magic prefix and format number at the start of a record.
-const MARKER: &[u8] = b"QEEPROM\x01";
-const FIELDS_LEN: usize = 12;
+/// Magic prefix and format number at the start of a settings record. Only format 2 is supported,
+/// since no release used format 1.
+const MARKER: &[u8] = b"QEEPROM\x02";
+const FIELDS_LEN: usize = 18;
 
 /// Offsets of QMK's magic number and the keyboard data version in the EEPROM.
 const EEPROM_MAGIC: usize = 0;

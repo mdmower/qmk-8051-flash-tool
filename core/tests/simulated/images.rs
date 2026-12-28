@@ -171,18 +171,22 @@ pub struct SettingsRecord {
     pub layout: u16,
     pub magic: u16,
     pub keyboard_data_version: u32,
+    pub arrangement: u32,
+    pub via_magic: u16,
 }
 
 impl SettingsRecord {
     /// Returns a record for firmware that will load all of these settings.
     pub fn matching(eeprom: &[u8], store_address: u16) -> Self {
         Self {
-            format: 1,
+            format: 2,
             size: eeprom.len() as u16,
             store_address,
             layout: SETTINGS_LAYOUT,
             magic: u16::from_le_bytes([eeprom[0], eeprom[1]]),
             keyboard_data_version: u32::from_le_bytes(eeprom[15..19].try_into().unwrap()),
+            arrangement: 0,
+            via_magic: 0,
         }
     }
 
@@ -193,6 +197,8 @@ impl SettingsRecord {
             record.extend(value.to_le_bytes());
         }
         record.extend(self.keyboard_data_version.to_le_bytes());
+        record.extend(self.arrangement.to_le_bytes());
+        record.extend(self.via_magic.to_le_bytes());
         put(image, 0x0300, &record);
     }
 }

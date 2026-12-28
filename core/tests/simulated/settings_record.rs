@@ -111,10 +111,12 @@ fn reports_a_reset_of_the_keyboard_data() {
 #[test]
 fn ignores_records_in_another_format() {
     for saved in [k668(), k580()] {
-        let other_format = |record: &mut SettingsRecord| {
-            record.format = 2;
-            record.magic ^= 1;
-        };
-        assert_eq!(merge(&saved, other_format), Ok(false));
+        for format in [1, 3] {
+            let other_format = |record: &mut SettingsRecord| {
+                record.format = format;
+                record.magic ^= 1;
+            };
+            assert_eq!(merge(&saved, other_format), Ok(false));
+        }
     }
 }
