@@ -7,6 +7,7 @@
 use std::io;
 use std::time::Duration;
 
+use super::record::Record;
 use super::{SLOT_LAYOUT, SLOT_MAGIC, SettingsError, store_sum};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{HidChannel, HidDevice, Host, UsbDevice, UsbId, find_only};
@@ -19,6 +20,14 @@ const STORE_READ: u8 = 0x81;
 const REFUSED: u8 = 0xFF;
 const CHUNK: usize = REPORT_LEN - 4;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Byte offsets within a slot header. The firmware writes the header last, so an interrupted header
+/// write is missing its final byte.
+const SLOT_SEQUENCE: usize = 2;
+const SLOT_SUM: usize = 4;
+const SLOT_CHECK: usize = 6;
+const SLOT_DATA_PAGES: usize = 9;
+const SLOT_VALID: u8 = 0xA5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -212,12 +221,63 @@ fn slot_header(eeprom: &[u8], layout: u16) -> [u8; PAGE] {
     const SEQUENCE: u16 = 1;
     let mut header = [0; PAGE];
     header[..2].copy_from_slice(SLOT_MAGIC);
-    header[2..4].copy_from_slice(&SEQUENCE.to_le_bytes());
-    header[4..6].copy_from_slice(&store_sum(eeprom).to_le_bytes());
+    header[SLOT_SEQUENCE..SLOT_SEQUENCE + 2].copy_from_slice(&SEQUENCE.to_le_bytes());
+    header[SLOT_SUM..SLOT_SUM + 2].copy_from_slice(&store_sum(eeprom).to_le_bytes());
     header[SLOT_LAYOUT..SLOT_LAYOUT + 2].copy_from_slice(&layout.to_le_bytes());
-    header[9] = (eeprom.len() / PAGE) as u8;
-    let sum = header.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
-    header[6] = 0xFF - sum;
-    header[PAGE - 1] = 0xA5;
+    header[SLOT_DATA_PAGES] = (eeprom.len() / PAGE) as u8;
+    header[SLOT_CHECK] = header_check(&header);
+    header[PAGE - 1] = SLOT_VALID;
     header
+}
+
+/// 0xFF minus the sum of all header bytes except the check byte and the last byte.
+fn header_check(header: &[u8]) -> u8 {
+    let sum = header[..PAGE - 1]
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| index != SLOT_CHECK)
+        .fold(0u8, |sum, (_, &byte)| sum.wrapping_add(byte));
+    0xFF - sum
+}
+
+/// Finds the settings slot that the firmware in `flash` (the full firmware region) would load,
+/// moves it to the first slot of the store, and clears the second slot so the end of the firmware
+/// region is empty. Returns `false` if `flash` has no settings record for a store at the end of the
+/// region.
+pub(crate) fn move_to_first_slot(flash: &mut [u8]) -> bool {
+    let Some(record) = Record::find(flash) else {
+        return false;
+    };
+    if flash.len() != CODE_SIZE || !is_store(record.size, record.store_address) {
+        return false;
+    }
+    let slot_len = record.size + PAGE;
+    let first = record.store_address;
+    let second = first + slot_len;
+    let sequence = |start: usize| slot_sequence(&flash[start..start + slot_len], record.layout);
+    // The firmware compares sequence numbers modulo 2^16.
+    let second_is_newest = match (sequence(first), sequence(second)) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(first), Some(second)) => first.wrapping_sub(second) as i16 <= 0,
+    };
+    if second_is_newest {
+        flash.copy_within(second..second + slot_len, first);
+    }
+    flash[second..second + slot_len].fill(0);
+    true
+}
+
+/// Returns the sequence number of a slot (data pages followed by the header page) if the firmware
+/// would accept it.
+fn slot_sequence(slot: &[u8], layout: u16) -> Option<u16> {
+    let (data, header) = slot.split_at(slot.len() - PAGE);
+    let le16 = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+    let is_valid = header.starts_with(SLOT_MAGIC)
+        && header[PAGE - 1] == SLOT_VALID
+        && header[SLOT_CHECK] == header_check(header)
+        && le16(SLOT_LAYOUT) == layout
+        && usize::from(header[SLOT_DATA_PAGES]) == data.len() / PAGE
+        && le16(SLOT_SUM) == store_sum(data);
+    is_valid.then(|| le16(SLOT_SEQUENCE))
 }

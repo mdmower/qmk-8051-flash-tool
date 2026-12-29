@@ -8,9 +8,39 @@ use std::time::Duration;
 use super::{Event, FIRMWARE_TIMEOUT, hex};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{BulkDevice, Host, POLL_INTERVAL, UsbDevice, UsbId, find_only, wait_at_port};
+use crate::image::LJMP;
 use crate::image::ch555::{CODE_SIZE, Image, PAGE};
+use crate::settings;
 
 pub const BOOTLOADER_ID: UsbId = UsbId::new(0x4348, 0x55e0);
+
+/// On-chip verification program used on chips whose bootloader cannot read flash when entered from
+/// firmware. After a reset, it checks the CRC-32 of 0x0040-0xEFFF and the bootloader version. If
+/// both match, it writes the image's first page using the bootloader's routines, erases itself, and
+/// starts the firmware. Otherwise, it enters the bootloader and leaves an error in the next
+/// READ_CONFIG reply. Source: `util/wch_isp_checker` in `qmk-8051`.
+pub const CHECKER: &[u8] = include_bytes!("../../assets/wch_isp_checker.bin");
+/// The image must leave flash empty from this address to the end of the firmware region.
+const CHECKER_ADDRESS: usize = 0xEE80;
+/// Address where the checker expects the copy of the image's first page, immediately followed by
+/// the CRC-32.
+const CHECKER_FIRST_PAGE: usize = 0xEFBC;
+const CRC_ADDRESS: usize = CODE_SIZE - 4;
+const _: () = assert!(CHECKER.len() <= CHECKER_FIRST_PAGE - CHECKER_ADDRESS);
+const _: () = assert!(CHECKER_FIRST_PAGE + PAGE == CRC_ADDRESS);
+/// Checker outcome reported in bytes 6 and 7 of the next READ_CONFIG reply (either an error with a
+/// reason code, or confirmation that the image is complete). The bootloader leaves these bytes
+/// untouched when entered from firmware.
+const CHECKER_ERROR: u8 = 0xCE;
+const CHECKER_DONE: u8 = 0xCD;
+/// Maximum total resets to attempt (the initial reset to run the checker, plus retries if the
+/// bootloader returns without a checker error). QMK enters the bootloader at startup while Esc is
+/// held.
+const CHECKER_RESETS: usize = 6;
+/// Delay before the next reset to give the user time to release any held keys.
+const KEY_PAUSE: Duration = Duration::from_secs(3);
+/// Timeout for the bootloader to disconnect from USB after a reset.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const IDENTIFY: u8 = 0xA1;
 const END: u8 = 0xA2;
@@ -31,13 +61,14 @@ const REPLUG_TIMEOUT: Duration = Duration::from_secs(120);
 
 type Uid = [u8; 8];
 
-/// Writes an image to a keyboard in the WCH bootloader, verifies it, and waits for
-/// `firmware_id` to appear. The first page is written last: while it remains erased, the chip
-/// boots into the bootloader on every power-up, so an interrupted flash can be retried after a
-/// replug.
+/// Writes an image to a keyboard in the WCH bootloader, verifies it, and waits for `firmware_id` to
+/// appear. The first page is written last so an interrupted flash leaves it erased: with an erased
+/// first page, power-up always enters the bootloader, letting the user replug and retry.
 ///
-/// Some chips cannot read their own flash when the bootloader was entered from firmware. On
-/// those, this erases the flash first and writes the image after the user replugs the keyboard.
+/// Some chips cannot read flash when the bootloader was entered from firmware. On those chips, the
+/// image is written alongside the checker, which verifies the flash after a reset and writes the
+/// first page itself. If the checker cannot be used or reports an error, flash is erased and the
+/// image is written once the user replugs the keyboard.
 pub fn flash(
     host: &mut dyn Host,
     image: &Image,
@@ -45,37 +76,66 @@ pub fn flash(
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let mut keyboard = KeyboardState::Unchanged;
-    write_image(host, image, report, &mut keyboard)
+    write_image(host, image, firmware_id, report, &mut keyboard)
         .and_then(|port| {
+            let Some(port) = port else {
+                return Ok(());
+            };
             report(Event::StartingFirmware);
             // The bootloader must disconnect before the firmware can appear.
             host.sleep(Duration::from_millis(500));
-            wait_at_port(host, &port, firmware_id, FIRMWARE_TIMEOUT)
+            wait_at_port(host, &port, firmware_id, FIRMWARE_TIMEOUT).map(|_| ())
         })
-        .map(|_| ())
         .map_err(|cause| cause.with(keyboard))
 }
 
+/// Returns the port the firmware will appear on, or `None` if the checker has already started it.
 fn write_image(
     host: &mut dyn Host,
     image: &Image,
+    firmware_id: UsbId,
     report: &mut dyn FnMut(Event),
     keyboard: &mut KeyboardState,
-) -> Result<String, Cause> {
+) -> Result<Option<String>, Cause> {
     let device = find_only(host, &[BOOTLOADER_ID])?;
     let mut port = device.port.clone();
     let (mut session, info) = Session::start(host, &device, report)?;
-    if !info.reads_flash {
-        if info.from_power_up {
-            return Err(cannot_verify());
+    let mut reads_flash = info.reads_flash;
+    if !reads_flash && info.from_power_up {
+        return Err(cannot_verify());
+    }
+    if !reads_flash {
+        match seal(image, report) {
+            Ok(flash) => {
+                // Even if the request fails, the bootloader may still have received it.
+                *keyboard = KeyboardState::NeedsFlash;
+                if write_sealed(&mut session, &flash, image.data().len(), report)? {
+                    let checked =
+                        run_checker(host, session, port, info.uid, firmware_id, report, keyboard)?;
+                    let Checked::Bootloader(bootloader) = checked else {
+                        return Ok(None);
+                    };
+                    session = bootloader.session;
+                    port = bootloader.port;
+                    reads_flash = bootloader.reads_flash;
+                } else {
+                    report(Event::Detail(
+                        "The bootloader rejected the image for the checker".to_owned(),
+                    ));
+                }
+            }
+            Err(reason) => report(Event::Detail(format!(
+                "The keyboard cannot check the image itself: {reason}"
+            ))),
         }
-        // Even if the request fails, the bootloader may still have received it.
+    }
+    if !reads_flash {
         *keyboard = KeyboardState::NeedsFlash;
         report(Event::Erasing);
         session.erase()?;
         drop(session);
 
-        let device = wait_for_replug(host, &port, report)?;
+        let device = wait_for_replug(host, &port, None, report)?;
         port = device.port.clone();
         let (new_session, new_info) = Session::start(host, &device, report)?;
         session = new_session;
@@ -98,18 +158,250 @@ fn write_image(
     session.write(0, first_page, &mut |_| {})?;
     *keyboard = KeyboardState::Written;
     session.end()?;
-    Ok(port)
+    Ok(Some(port))
+}
+
+/// Builds the firmware region to flash when using the checker: a temporary first page, the image
+/// from its second page onward, the checker itself, a copy of the real first page, and the CRC-32
+/// of 0x0040-0xEFFB. The temporary first page starts with 00 00 followed by a jump to the checker,
+/// so a reset runs the checker while a power-up still enters the bootloader. Moves any settings in
+/// the image's store to the first slot first (clearing the second slot, which overlaps the
+/// checker's region). Fails if the image starts with 00 00 or still uses the checker's region.
+fn seal(image: &Image, report: &mut dyn FnMut(Event)) -> Result<Vec<u8>, String> {
+    let mut flash = image.data().to_vec();
+    flash.resize(CODE_SIZE, 0);
+    if flash[..2] == [0, 0] {
+        return Err("the image starts with 00 00".to_owned());
+    }
+    let is_free = |flash: &[u8]| flash[CHECKER_ADDRESS..].iter().all(|&byte| byte == 0);
+    if !is_free(&flash) && settings::ch555::move_to_first_slot(&mut flash) {
+        report(Event::Detail(
+            "Moved the newest settings to the first slot of the store".to_owned(),
+        ));
+    }
+    if !is_free(&flash) {
+        return Err(format!(
+            "the image uses 0x{CHECKER_ADDRESS:04X}-0x{:04X}",
+            CODE_SIZE - 1
+        ));
+    }
+    flash[CHECKER_ADDRESS..][..CHECKER.len()].copy_from_slice(CHECKER);
+    flash.copy_within(..PAGE, CHECKER_FIRST_PAGE);
+    let crc = crc32(&flash[PAGE..CRC_ADDRESS]);
+    flash[CRC_ADDRESS..].copy_from_slice(&crc.to_le_bytes());
+    flash[..PAGE].fill(0);
+    flash[2] = LJMP;
+    flash[3..5].copy_from_slice(&(CHECKER_ADDRESS as u16).to_be_bytes());
+    Ok(flash)
+}
+
+/// Standard zlib CRC-32 (reflected, polynomial 0xEDB88320).
+fn crc32(data: &[u8]) -> u32 {
+    let crc = data.iter().fold(!0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+        })
+    });
+    !crc
+}
+
+/// Erases flash and programs `flash` in three parts: from the start of the second page up to `used`
+/// (capped at the checker's address), the checker itself, and finally the temporary first page.
+/// Returns `false` if the bootloader rejects a packet. Because the bootloader cannot verify writes
+/// in this session, verification is left to the checker after a reset.
+fn write_sealed(
+    session: &mut Session,
+    flash: &[u8],
+    used: usize,
+    report: &mut dyn FnMut(Event),
+) -> Result<bool, Cause> {
+    report(Event::Erasing);
+    session.erase()?;
+    let parts = [
+        PAGE..used.min(CHECKER_ADDRESS),
+        CHECKER_ADDRESS..CODE_SIZE,
+        0..PAGE,
+    ];
+    let total: usize = parts.iter().map(|part| part.len()).sum();
+    let mut written = 0;
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        let len = part.len();
+        let rejected = session.program(part.start, &flash[part], &mut |done| {
+            report(Event::Writing {
+                done: written + done,
+                total,
+            });
+        })?;
+        if rejected.is_some() {
+            return Ok(false);
+        }
+        written += len;
+    }
+    Ok(true)
+}
+
+enum Checked {
+    /// The firmware started.
+    Started,
+    /// The image is incomplete.
+    Bootloader(Bootloader),
+}
+
+struct Bootloader {
+    session: Session,
+    port: String,
+    reads_flash: bool,
+}
+
+/// Resets the chip to run the checker and waits for the firmware to appear. Returns the bootloader
+/// session if the bootloader comes back with a checker error or after a power-up. If the bootloader
+/// comes back without an error, the firmware may have started it because a key is held; in that
+/// case, it asks the user to release any held keys and resets the chip again.
+fn run_checker(
+    host: &mut dyn Host,
+    mut session: Session,
+    mut port: String,
+    uid: Uid,
+    firmware_id: UsbId,
+    report: &mut dyn FnMut(Event),
+    keyboard: &mut KeyboardState,
+) -> Result<Checked, Cause> {
+    for reset in 0..CHECKER_RESETS {
+        if reset > 0 {
+            report(Event::ReleaseKeys);
+            host.sleep(KEY_PAUSE);
+        }
+        if *keyboard != KeyboardState::Written {
+            *keyboard = KeyboardState::Unconfirmed;
+        }
+        report(Event::Checking);
+        session.end()?;
+        drop(session);
+        let (device, replugged) = match wait_for_checker(host, &port, firmware_id) {
+            Some(device) => (device, false),
+            None => (
+                wait_for_replug(host, &port, Some(firmware_id), report)?,
+                true,
+            ),
+        };
+        if device.id != BOOTLOADER_ID {
+            if device.id != firmware_id {
+                // Only a complete image can boot into firmware.
+                *keyboard = KeyboardState::Written;
+                return Err(Cause::DidNotAppear(firmware_id));
+            }
+            return Ok(Checked::Started);
+        }
+        port = device.port.clone();
+        let (new_session, info) = Session::start(host, &device, report)?;
+        session = new_session;
+        if info.uid != uid && session.read_config()?.uid != uid {
+            return Err(Cause::OtherKeyboard);
+        }
+        if info.reads_flash {
+            return Ok(Checked::Bootloader(Bootloader {
+                session,
+                port,
+                reads_flash: true,
+            }));
+        }
+        // A power-up clears any checker result.
+        let result = if replugged { [0; 2] } else { info.checker };
+        match result {
+            [CHECKER_ERROR, reason] => {
+                report(Event::Detail(format!(
+                    "The checker found an error: {}",
+                    checker_error(reason, info.version)
+                )));
+                *keyboard = KeyboardState::NeedsFlash;
+                return Ok(Checked::Bootloader(Bootloader {
+                    session,
+                    port,
+                    reads_flash: false,
+                }));
+            }
+            [CHECKER_DONE, _] => {
+                *keyboard = KeyboardState::Written;
+                report(Event::Detail(
+                    "The image is complete, but the firmware started the bootloader".to_owned(),
+                ));
+            }
+            _ => report(Event::Detail(
+                "The bootloader started without a result from the checker".to_owned(),
+            )),
+        }
+    }
+    Err(Cause::BootloaderReturned)
+}
+
+/// On error, the checker leaves the CRC register in the bytes that normally hold the bootloader
+/// version.
+fn checker_error(reason: u8, register: [u8; 4]) -> String {
+    match reason {
+        1 => format!(
+            "wrong CRC-32 (register {:08X})",
+            u32::from_le_bytes(register)
+        ),
+        2 => "unknown bootloader version".to_owned(),
+        3 => "the first page did not read back as written".to_owned(),
+        _ => format!("unknown reason {reason}"),
+    }
+}
+
+/// Waits for the bootloader at `port` to disconnect after a reset, then waits for the firmware or
+/// bootloader to appear there. If neither appears in time, falls back to returning any device with
+/// a different ID at `port`, or `None`.
+fn wait_for_checker(host: &mut dyn Host, port: &str, firmware_id: UsbId) -> Option<UsbDevice> {
+    fn at_port(host: &mut dyn Host, port: &str) -> Vec<UsbDevice> {
+        let mut devices = host.devices();
+        devices.retain(|device| device.port == port);
+        devices
+    }
+
+    let deadline = host.now() + LEAVE_TIMEOUT;
+    while let Some(device) = at_port(host, port)
+        .into_iter()
+        .find(|device| device.id == BOOTLOADER_ID)
+    {
+        if host.now() >= deadline {
+            return Some(device);
+        }
+        host.sleep(POLL_INTERVAL);
+    }
+    let deadline = host.now() + FIRMWARE_TIMEOUT;
+    loop {
+        let devices = at_port(host, port);
+        let found = devices
+            .iter()
+            .find(|device| device.id == BOOTLOADER_ID || device.id == firmware_id);
+        if let Some(device) = found {
+            if device.id == BOOTLOADER_ID {
+                host.sleep(Duration::from_millis(500));
+            }
+            return Some(device.clone());
+        }
+        if host.now() >= deadline {
+            return devices.into_iter().next();
+        }
+        host.sleep(POLL_INTERVAL);
+    }
 }
 
 fn cannot_verify() -> Cause {
     Cause::UnexpectedReply("the bootloader cannot read the flash to verify it".to_owned())
 }
 
-/// Waits for the keyboard on `port` to disconnect and for a bootloader to appear on any port,
-/// ignoring bootloaders that were already connected.
+/// Waits for the keyboard at `port` to disconnect, then waits for a newly connected bootloader on
+/// any port (ignoring any that were already present). When flash might already hold a complete
+/// image, `firmware` gives its USB ID; in that case, the function also returns any device appearing
+/// at `port`, or a device with that ID on a previously empty port.
 fn wait_for_replug(
     host: &mut dyn Host,
     port: &str,
+    firmware: Option<UsbId>,
     report: &mut dyn FnMut(Event),
 ) -> Result<UsbDevice, Cause> {
     fn bootloaders(host: &mut dyn Host) -> Vec<UsbDevice> {
@@ -122,6 +414,12 @@ fn wait_for_replug(
     let deadline = host.now() + REPLUG_TIMEOUT;
     let mut others = bootloaders(host);
     others.retain(|device| device.port != port);
+    let mut used: Vec<_> = host
+        .devices()
+        .into_iter()
+        .map(|device| device.port)
+        .collect();
+    used.retain(|used| used != port);
     while bootloaders(host).iter().any(|device| device.port == port) {
         if host.now() >= deadline {
             return Err(Cause::NotReplugged);
@@ -139,12 +437,24 @@ fn wait_for_replug(
             }
             _ => return Err(Cause::SeveralFound(back)),
         }
-        if host.devices().iter().any(|device| device.port == port) {
-            return Err(Cause::DidNotAppear(BOOTLOADER_ID));
+        let devices = host.devices();
+        match firmware {
+            Some(id) => {
+                let found = devices.into_iter().find(|device| {
+                    device.port == port || device.id == id && !used.contains(&device.port)
+                });
+                if let Some(device) = found {
+                    return Ok(device);
+                }
+            }
+            None if devices.iter().any(|device| device.port == port) => {
+                return Err(Cause::DidNotAppear(BOOTLOADER_ID));
+            }
+            None => {}
         }
         host.sleep(POLL_INTERVAL);
     }
-    Err(Cause::DidNotAppear(BOOTLOADER_ID))
+    Err(Cause::DidNotAppear(firmware.unwrap_or(BOOTLOADER_ID)))
 }
 
 struct Config {
@@ -152,13 +462,17 @@ struct Config {
     from_power_up: bool,
     version: [u8; 4],
     uid: Uid,
+    /// Bytes 6 and 7 of the reply, where the checker leaves its result.
+    checker: [u8; 2],
 }
 
 struct SessionInfo {
     from_power_up: bool,
     /// Whether the bootloader can read flash in this session (needed for verification).
     reads_flash: bool,
+    version: [u8; 4],
     uid: Uid,
+    checker: [u8; 2],
 }
 
 struct Session {
@@ -196,7 +510,9 @@ impl Session {
         let info = SessionInfo {
             from_power_up: config.from_power_up,
             reads_flash,
+            version: config.version,
             uid: config.uid,
+            checker: config.checker,
         };
         Ok((session, info))
     }
@@ -235,6 +551,7 @@ impl Session {
             from_power_up: reply[10] & STARTED_AT_POWER_UP != 0,
             version,
             uid,
+            checker: [reply[6], reply[7]],
         })
     }
 
@@ -276,15 +593,11 @@ impl Session {
         report: &mut dyn FnMut(Event),
     ) -> Result<(), Cause> {
         let total = data.len();
-        for (offset, part) in chunks(data) {
-            let reply = self.send_data(PROGRAM, address + offset, part)?;
-            if reply[4] != 0 {
-                return Err(unexpected(PROGRAM, &reply));
-            }
-            report(Event::Writing {
-                done: offset + part.len(),
-                total,
-            });
+        let rejected = self.program(address, data, &mut |done| {
+            report(Event::Writing { done, total });
+        })?;
+        if let Some(reply) = rejected {
+            return Err(unexpected(PROGRAM, &reply));
         }
         for (offset, part) in chunks(data) {
             let reply = self.send_data(VERIFY, address + offset, part)?;
@@ -299,6 +612,24 @@ impl Session {
             });
         }
         Ok(())
+    }
+
+    /// Programs `data` without verification, reporting the number of bytes sent. If the bootloader
+    /// rejects a packet, returns the bootloader's reply.
+    fn program(
+        &mut self,
+        address: usize,
+        data: &[u8],
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Option<Vec<u8>>, Cause> {
+        for (offset, part) in chunks(data) {
+            let reply = self.send_data(PROGRAM, address + offset, part)?;
+            if reply[4] != 0 {
+                return Ok(Some(reply));
+            }
+            progress(offset + part.len());
+        }
+        Ok(None)
     }
 
     /// Payload layout: 32-bit address, one unused byte, and the data XORed with the key.

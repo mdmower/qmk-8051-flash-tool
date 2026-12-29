@@ -17,9 +17,9 @@ const EEPROM_MAGIC: usize = 0;
 const EEPROM_KEYBOARD_DATA_VERSION: usize = 15;
 
 pub struct Record {
-    size: usize,
-    store_address: usize,
-    layout: u16,
+    pub(super) size: usize,
+    pub(super) store_address: usize,
+    pub(super) layout: u16,
     magic: u16,
     /// 0 if the firmware has no keyboard data.
     keyboard_data_version: u32,

@@ -23,6 +23,9 @@ pub enum Cause {
     SeveralFound(Vec<UsbDevice>),
     DidNotAppear(UsbId),
     NotReplugged,
+    /// The keyboard kept entering the bootloader instead of starting the firmware after the checker
+    /// ran.
+    BootloaderReturned,
     OtherKeyboard,
     InBootloader,
     /// Flash cannot be read from CH555 keyboards once QMK replaces the stock firmware.
@@ -51,6 +54,7 @@ impl Cause {
         match self {
             Self::NoKeyboard => Some("If the keyboard has a wireless mode switch, set it to OFF."),
             Self::InBootloader => Some("Unplug the keyboard, plug it back in, and try again."),
+            Self::BootloaderReturned => Some("Release all keys on the keyboard."),
             Self::MissingUdevRules => Some(UDEV_HELP),
             Self::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(UDEV_HELP),
             Self::Usb(error)
@@ -96,6 +100,10 @@ impl fmt::Display for Cause {
             }
             Self::DidNotAppear(id) => write!(f, "{id} did not appear"),
             Self::NotReplugged => write!(f, "The keyboard was not unplugged and plugged back in"),
+            Self::BootloaderReturned => write!(
+                f,
+                "The keyboard kept starting the bootloader instead of the firmware"
+            ),
             Self::OtherKeyboard => write!(f, "A different keyboard was plugged in"),
             Self::InBootloader => write!(f, "The keyboard is already in bootloader mode"),
             Self::CannotReadFlash => write!(
@@ -146,6 +154,10 @@ pub enum KeyboardState {
     /// The firmware is complete, but the keyboard did not start it before the timeout. A replug
     /// will start it.
     Written,
+    /// The image was written for the keyboard to verify on restart, but the outcome is unknown. If
+    /// verification succeeded, replugging will start the firmware; otherwise, the keyboard will
+    /// stay in the bootloader until another flash succeeds.
+    Unconfirmed,
 }
 
 #[derive(Debug)]
@@ -171,6 +183,10 @@ impl Error {
             KeyboardState::Written => "The firmware was written, but the keyboard didn't restart. \
                 Unplug it and plug it back in."
                 .to_owned(),
+            KeyboardState::Unconfirmed => format!(
+                "The keyboard may not have finished checking the firmware. Unplug it and plug it \
+                 back in. If it still doesn't work, {retry}"
+            ),
         };
         let cause = self.cause.help().map(str::to_owned);
         cause.into_iter().chain([state]).collect()

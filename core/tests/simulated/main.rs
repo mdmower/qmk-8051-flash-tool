@@ -54,7 +54,9 @@ fn pull_the_cable_at_every_request(
             match state {
                 KeyboardState::Unchanged => assert!(world.flash() == before, "{}", at()),
                 KeyboardState::Written => expected(&world),
-                KeyboardState::NeedsFlash | KeyboardState::FirstPageIncomplete => {}
+                KeyboardState::NeedsFlash
+                | KeyboardState::FirstPageIncomplete
+                | KeyboardState::Unconfirmed => {}
             }
 
             world.replug();

@@ -18,6 +18,32 @@ const APP_END: usize = 0xEFC0;
 const MARKER_ADDRESS: usize = 0x27C0;
 const MARKER: [u8; 4] = [0xAA, 0x55, 0x33, 0xCC];
 
+const LJMP: u8 = 0x02;
+const CHECKER_ADDRESS: usize = 0xEE80;
+const CHECKER_FIRST_PAGE: usize = 0xEFBC;
+/// Expected CRC register value after processing data that ends with its own CRC-32.
+const CRC_RESIDUE: u32 = 0xDEBB_20E3;
+const CHECKER_ERROR: u8 = 0xCE;
+const CHECKER_DONE: u8 = 0xCD;
+const STALE_REPLY: [u8; 16] = [0x90; 16];
+
+/// The checker's CRC-32 register (reflected, polynomial 0xEDB88320, initial value 0xFFFFFFFF, no
+/// final XOR).
+pub fn crc_register(data: &[u8]) -> u32 {
+    let mut register = u32::MAX;
+    for &byte in data {
+        register ^= u32::from(byte);
+        for _ in 0..8 {
+            let carry = register & 1 != 0;
+            register >>= 1;
+            if carry {
+                register ^= 0xEDB8_8320;
+            }
+        }
+    }
+    register
+}
+
 #[derive(Debug)]
 pub struct Ch555 {
     pub flash: Vec<u8>,
@@ -36,7 +62,16 @@ pub struct Ch555 {
     pub corrupt_address: Option<usize>,
     /// The end of every reply from the Evision bootloader.
     pub fingerprint: [u8; 4],
+    /// Whether the WCH bootloader's routines match version 2.3.0, the only version the checker can
+    /// call into.
+    pub known_bootloader: bool,
+    /// Remaining times QMK will immediately re-enter the WCH bootloader on startup, simulating Esc
+    /// being held down.
+    pub esc_held: usize,
     pub power_failing: bool,
+    /// Bytes 6-21 of the READ_CONFIG reply in xRAM. The WCH bootloader only overwrites them in
+    /// sessions where it can read flash, allowing the checker to leave its result there.
+    stale_reply: [u8; 16],
     evision_bootloader: Vec<u8>,
     stock_app: Vec<u8>,
     mode: Mode,
@@ -78,7 +113,10 @@ impl Ch555 {
             lost_replies: 0,
             corrupt_address: None,
             fingerprint: [0x00, 0x11, 0x22, 0x33],
+            known_bootloader: true,
+            esc_held: 0,
             power_failing: false,
+            stale_reply: STALE_REPLY,
             evision_bootloader: flash[..MARKER_ADDRESS].to_vec(),
             stock_app: flash[APP..CODE_SIZE].to_vec(),
             flash,
@@ -98,6 +136,7 @@ impl Ch555 {
 
     /// The chip starts the WCH bootloader if the first two bytes of flash are 0.
     pub fn power_up(&mut self) {
+        self.stale_reply = STALE_REPLY;
         if self.flash[..2] == [0, 0] {
             self.mode = Mode::Wch(Wch::new(true));
         } else {
@@ -107,6 +146,63 @@ impl Ch555 {
 
     pub fn jump_to_wch_bootloader(&mut self) {
         assert!(matches!(self.mode, Mode::Qmk { .. }), "{:?}", self.mode);
+        self.mode = Mode::Wch(Wch::new(false));
+    }
+
+    /// Execution starts at 0x0000. If the first two bytes are erased, they run as NOPs, falling
+    /// through into either the jump to the checker or code that fails to start.
+    fn reset(&mut self) {
+        let jump = [LJMP, (CHECKER_ADDRESS >> 8) as u8, CHECKER_ADDRESS as u8];
+        if self.flash[..2] != [0, 0] {
+            self.start_firmware();
+        } else if self.flash[2..5] == jump
+            && self.flash[CHECKER_ADDRESS..].starts_with(wch::CHECKER)
+        {
+            self.run_checker();
+        } else {
+            self.mode = Mode::Nothing;
+        }
+        if self.esc_held > 0 && matches!(self.mode, Mode::Qmk { .. }) {
+            self.esc_held -= 1;
+            self.mode = Mode::Wch(Wch::new(false));
+        }
+    }
+
+    /// Mirrors `checker.asm` in `qmk-8051`: checks the CRC-32 of 0x0040-0xEFFF and the bootloader
+    /// version, then writes the first page from its copy (bytes 2-63, then 0-1), reading each part
+    /// back.
+    fn run_checker(&mut self) {
+        let register = crc_register(&self.flash[PAGE..CODE_SIZE]);
+        self.stale_reply[12..].copy_from_slice(&register.to_le_bytes());
+        let reason = if register != CRC_RESIDUE {
+            1
+        } else if !self.known_bootloader {
+            2
+        } else {
+            let page = self.flash[CHECKER_FIRST_PAGE..CHECKER_FIRST_PAGE + PAGE].to_vec();
+            self.flash[..PAGE].fill(0);
+            let mut matches = true;
+            for part in [2..PAGE, 0..2] {
+                if !matches {
+                    break;
+                }
+                self.program(part.start, &page[part.clone()]);
+                if self.power_failing {
+                    self.mode = Mode::Nothing;
+                    return;
+                }
+                matches = self.flash[part.clone()] == page[part];
+            }
+            if matches {
+                self.stale_reply[0] = CHECKER_DONE;
+                self.flash[CHECKER_ADDRESS..CODE_SIZE].fill(0);
+                self.start_firmware();
+                return;
+            }
+            self.flash[..PAGE].fill(0);
+            3
+        };
+        self.stale_reply[..2].copy_from_slice(&[CHECKER_ERROR, reason]);
         self.mode = Mode::Wch(Wch::new(false));
     }
 
@@ -154,7 +250,7 @@ impl Ch555 {
         };
         self.mode = mode;
         if reply.restarted {
-            self.start_firmware();
+            self.reset();
         }
         reply
     }
@@ -535,15 +631,15 @@ impl Ch555 {
                 wch.uid_sum = self.uid.iter().fold(0, |sum, &byte| sum.wrapping_add(byte));
                 assert_eq!(payload, [0x1F, 0]);
                 let mut reply = vec![0x1F, 0];
-                let mut config = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0xC2, 0x06, 0xFB];
-                let mut version = [0x00, 0x02, 0x03, 0x00];
-                if !reads_flash {
-                    config = [0x90; 12];
-                    version = [0x90; 4];
+                if reads_flash {
+                    let config = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0xC2, 0x06, 0xFB];
+                    let version = [0x00, 0x02, 0x03, 0x00];
+                    self.stale_reply[..12].copy_from_slice(&config);
+                    self.stale_reply[12..].copy_from_slice(&version);
                 }
-                config[4] = config[4] & !0x20 | u8::from(wch.from_power_up) << 5;
-                reply.extend(config);
-                reply.extend(version);
+                let config = &mut self.stale_reply[4];
+                *config = *config & !0x20 | u8::from(wch.from_power_up) << 5;
+                reply.extend(self.stale_reply);
                 reply.extend(self.uid);
                 reply
             }

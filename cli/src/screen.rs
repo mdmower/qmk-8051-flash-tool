@@ -31,6 +31,8 @@ const IN_BOOTLOADER: u8 = 1;
 const WRITING: u8 = 2;
 /// Flash is erased, and the next step waits for the user.
 const ERASED: u8 = 3;
+/// The keyboard is verifying the image on its own, so flashing may already be complete.
+const CHECKING: u8 = 4;
 
 /// Whether the cursor is at the end of an unfinished progress line.
 static IN_PROGRESS_LINE: AtomicBool = AtomicBool::new(false);
@@ -50,6 +52,12 @@ pub fn handle_ctrl_c() {
             }
             ERASED => {
                 eprintln!("The keyboard won't work until you run this command again.");
+            }
+            CHECKING => {
+                eprintln!(
+                    "Unplug the keyboard and plug it back in. If it doesn't work, run this \
+                     command again."
+                );
             }
             _ => {}
         }
@@ -136,12 +144,16 @@ impl Ui for Screen {
     }
 
     fn event(&mut self, event: Event) {
+        let current = ACTIVITY.load(Ordering::SeqCst);
         let activity = match event {
             Event::StartingBootloader | Event::Reading { .. } => IN_BOOTLOADER,
             Event::Erasing | Event::Writing { .. } | Event::Verifying { .. } => WRITING,
+            Event::Checking | Event::ReleaseKeys => CHECKING,
+            // Once the checker has run, replugging may start the firmware.
+            Event::Replug if current == CHECKING => CHECKING,
             Event::Replug | Event::Retrying { .. } => ERASED,
             Event::StartingFirmware => IDLE,
-            Event::Detail(_) => ACTIVITY.load(Ordering::SeqCst),
+            Event::Detail(_) => current,
         };
         ACTIVITY.store(activity, Ordering::SeqCst);
         if let Some((step, progress)) = event.step() {
@@ -151,6 +163,10 @@ impl Ui for Screen {
             Event::Replug => {
                 self.note("waiting for a replug");
                 self.line("Unplug the keyboard and plug it back in.");
+            }
+            Event::ReleaseKeys => {
+                self.note("the bootloader started again");
+                self.line("Release all keys on the keyboard.");
             }
             Event::Retrying {
                 error,

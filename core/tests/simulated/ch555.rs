@@ -8,8 +8,11 @@ use flash_core::protocol::{evision, stock, wch};
 use flash_core::{Cause, Error, Event, KeyboardState, UsbId};
 use sha2::{Digest, Sha256};
 
-use crate::images::{ch555_chip, ch555_qmk, ch555_running, ch555_stock, keyboard};
-use crate::sim::ch555::is_mismatch_at;
+use crate::images::{
+    SettingsRecord, ch555_chip, ch555_loaded_settings, ch555_qmk, ch555_running, ch555_stock,
+    filler, keyboard, put_ch555_slot,
+};
+use crate::sim::ch555::{crc_register, is_mismatch_at};
 use crate::sim::{Chip, Request, World};
 use crate::{on_replug, pull_the_cable_at_every_request};
 
@@ -34,6 +37,14 @@ fn bootloader_world(reads_after_jump: bool) -> World {
         .firmware
         .push((ch555_qmk(qmk_id(), IMAGE_LEN), qmk_id()));
     world.press_fn_esc();
+    world
+}
+
+/// A keyboard with an unknown WCH bootloader version, causing the checker to report an error and
+/// forcing a replug.
+fn replug_world() -> World {
+    let world = bootloader_world(false);
+    world.ch555().known_bootloader = false;
     world
 }
 
@@ -84,6 +95,175 @@ fn stepping_stone_is_the_published_file() {
         sha256,
         "3bb0e9e04aec56abee870eddfaf8c93a4cb73937e09fac2a12f305a94ee73735"
     );
+}
+
+#[test]
+fn checker_is_the_published_file() {
+    let sha256: String = Sha256::digest(wch::CHECKER)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        sha256,
+        "fab4640e6635fdbeca0f44a7a0f5f03e37e243429a91f6a9c61502b979e2d3c8"
+    );
+}
+
+#[test]
+fn simulated_checker_computes_crc32() {
+    assert_eq!(!crc_register(b"123456789"), 0xCBF4_3926);
+}
+
+/// Fails the test if a replug is requested.
+fn no_replug(event: Event) {
+    assert_ne!(event, Event::Replug);
+}
+
+#[test]
+fn flashes_without_a_replug_through_the_checker() {
+    let world = bootloader_world(false);
+    wch::flash(&mut world.clone(), &image(), qmk_id(), &mut no_replug).unwrap();
+    assert_runs_qmk(&world);
+
+    let world = stock_world(false);
+    evision::install(&mut world.clone(), &image(), qmk_id(), &mut no_replug).unwrap();
+    assert_runs_qmk(&world);
+}
+
+#[test]
+fn falls_back_to_a_replug_after_an_error_from_the_checker() {
+    for reason in [
+        "wrong CRC-32",
+        "unknown bootloader version",
+        "the first page did not read back as written",
+    ] {
+        let world = bootloader_world(false);
+        match reason {
+            "wrong CRC-32" => world.ch555().corrupt_address = Some(0x0400),
+            "unknown bootloader version" => world.ch555().known_bootloader = false,
+            _ => {}
+        }
+        let events = world.clone();
+        let mut details = Vec::new();
+        let mut replugs = 0;
+        wch::flash(
+            &mut world.clone(),
+            &image(),
+            qmk_id(),
+            &mut |event| match event {
+                // The checker writes the first page after this.
+                Event::Checking if reason.starts_with("the first page") => {
+                    events.ch555().corrupt_address = Some(0x0010);
+                }
+                Event::Replug => {
+                    replugs += 1;
+                    events.schedule_replug(0, "1-1");
+                }
+                Event::Detail(detail) => details.push(detail),
+                _ => {}
+            },
+        )
+        .unwrap();
+        assert_eq!(replugs, 1, "{reason}");
+        let error = format!("The checker found an error: {reason}");
+        assert!(
+            details.iter().any(|detail| detail.starts_with(&error)),
+            "{details:?}"
+        );
+        assert_runs_qmk(&world);
+    }
+}
+
+#[test]
+fn asks_to_release_held_keys_after_the_checker() {
+    let world = bootloader_world(false);
+    world.ch555().esc_held = 2;
+    let mut releases = 0;
+    wch::flash(&mut world.clone(), &image(), qmk_id(), &mut |event| {
+        no_replug(event.clone());
+        if event == Event::ReleaseKeys {
+            releases += 1;
+        }
+    })
+    .unwrap();
+    assert_eq!(releases, 2);
+    assert_runs_qmk(&world);
+
+    let world = bootloader_world(false);
+    world.ch555().esc_held = 6;
+    let error = update(&world).unwrap_err();
+    assert!(matches!(error.cause, Cause::BootloaderReturned), "{error}");
+    assert_eq!(error.keyboard, KeyboardState::Written);
+    assert_runs_qmk(&world);
+}
+
+#[test]
+fn needs_a_replug_if_the_image_uses_the_checker_space() {
+    let long = ch555_qmk(qmk_id(), CODE_SIZE);
+    let world = bootloader_world(false);
+    world.ch555().firmware.push((long.clone(), qmk_id()));
+    let image = Image::parse(&long).unwrap();
+    let mut details = Vec::new();
+    let events = world.clone();
+    wch::flash(
+        &mut world.clone(),
+        &image,
+        qmk_id(),
+        &mut |event| match event {
+            Event::Replug => events.schedule_replug(0, "1-1"),
+            Event::Detail(detail) => details.push(detail),
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.ends_with("uses 0xEE80-0xEFFF")),
+        "{details:?}"
+    );
+    assert_holds(&world, &image);
+}
+
+#[test]
+fn moves_the_newest_settings_to_the_first_slot() {
+    const STORE: usize = 0xDF80;
+    const SLOT: usize = 2048 + 64;
+    let (older, newer) = (filler(2048, 7), filler(2048, 8));
+    let mut code = ch555_qmk(qmk_id(), 0x3000);
+    SettingsRecord::matching(&older, STORE as u16).put(&mut code);
+    for (first, second, loaded) in [
+        (Some(4), Some(5), &newer),
+        (Some(5), Some(4), &older),
+        (None, Some(5), &newer),
+        (Some(0xFFFF), Some(0), &newer),
+        (Some(0), Some(0xFFFF), &older),
+    ] {
+        let mut flash = code.clone();
+        flash.resize(CODE_SIZE, 0);
+        let first_data = if first.is_some() { &older } else { &newer };
+        put_ch555_slot(&mut flash, STORE, first_data, first);
+        put_ch555_slot(&mut flash, STORE + SLOT, &newer, second);
+        if first.is_none() {
+            // An interrupted save to the first slot that stopped before writing its header.
+            flash[STORE + SLOT - 64..STORE + SLOT].fill(0);
+        }
+        assert!(ch555_loaded_settings(&flash, STORE) == Some(loaded.clone()));
+        let image = Image::parse(&flash).unwrap();
+
+        let world = bootloader_world(false);
+        world.ch555().firmware.push((code.clone(), qmk_id()));
+        wch::flash(&mut world.clone(), &image, qmk_id(), &mut no_replug).unwrap();
+        let written = world.flash();
+        assert!(written[..STORE] == flash[..STORE]);
+        assert!(
+            written[STORE + SLOT..CODE_SIZE]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert!(ch555_loaded_settings(&written, STORE) == Some(loaded.clone()));
+        assert_eq!(world.usb_id(), Some(qmk_id()));
+    }
 }
 
 #[test]
@@ -141,12 +321,17 @@ fn waits_for_a_computer_that_detects_keyboards_slowly() {
 
 #[test]
 fn reports_firmware_that_does_not_start() {
-    let world = bootloader_world(true);
-    world.ch555().firmware.clear();
-    let error = update(&world).unwrap_err();
-    assert!(matches!(error.cause, Cause::DidNotAppear(id) if id == qmk_id()));
-    assert_eq!(error.keyboard, KeyboardState::Written);
-    assert_holds(&world, &image());
+    for (reads_after_jump, state) in [
+        (true, KeyboardState::Written),
+        (false, KeyboardState::Unconfirmed),
+    ] {
+        let world = bootloader_world(reads_after_jump);
+        world.ch555().firmware.clear();
+        let error = update(&world).unwrap_err();
+        assert!(matches!(error.cause, Cause::DidNotAppear(id) if id == qmk_id()));
+        assert_eq!(error.keyboard, state);
+        assert_holds(&world, &image());
+    }
 }
 
 #[test]
@@ -212,7 +397,7 @@ fn restores_stock_firmware() {
 
 #[test]
 fn accepts_a_replug_at_another_port() {
-    let world = bootloader_world(false);
+    let world = replug_world();
     let events = world.clone();
     wch::flash(&mut world.clone(), &image(), qmk_id(), &mut |event| {
         if event == Event::Replug {
@@ -225,7 +410,7 @@ fn accepts_a_replug_at_another_port() {
 
 #[test]
 fn does_not_write_to_another_keyboard_after_the_replug() {
-    let world = bootloader_world(false);
+    let world = replug_world();
     let mut other = ch555_chip(false);
     other.uid[0] ^= 0xFF;
     other.flash[..CODE_SIZE].fill(0);
@@ -246,7 +431,7 @@ fn does_not_write_to_another_keyboard_after_the_replug() {
 
 #[test]
 fn reports_a_missing_replug() {
-    let world = bootloader_world(false);
+    let world = replug_world();
     let error = wch::flash(&mut world.clone(), &image(), qmk_id(), &mut |_| {}).unwrap_err();
     assert!(matches!(error.cause, Cause::NotReplugged));
     assert_eq!(error.keyboard, KeyboardState::NeedsFlash);

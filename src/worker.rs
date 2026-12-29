@@ -212,6 +212,7 @@ impl Monitor for JobMonitor<'_> {
         }
         match &event {
             Event::Replug => self.log.note("waiting for a replug"),
+            Event::ReleaseKeys => self.log.note("the bootloader started again"),
             Event::Retrying { error, .. } => self.log.note(format_args!("failed: {error}")),
             Event::Detail(detail) => self.log.note(detail),
             _ => {}

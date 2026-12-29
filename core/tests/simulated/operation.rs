@@ -97,6 +97,8 @@ fn keeps_the_state_of_an_earlier_attempt() {
 fn does_not_retry_with_another_keyboard() {
     let id = keyboard("k580").qmk_id;
     let world = ch555_running(&ch555_qmk(id, 0x3000), id, false);
+    // The checker reports an error, so flashing falls back to a replug.
+    world.ch555().known_bootloader = false;
     world.press_fn_esc();
     let mut other = ch555_chip(false);
     other.uid[0] ^= 1;

@@ -30,6 +30,11 @@ pub enum Event {
     Replug,
     /// The keyboard is restarting into its firmware.
     StartingFirmware,
+    /// The keyboard is restarting to verify the image and start the firmware.
+    Checking,
+    /// The firmware entered the bootloader again, likely because a key is held down. The keyboard
+    /// will reset again shortly.
+    ReleaseKeys,
     /// An attempt failed; another will start once the keyboard is ready.
     Retrying {
         error: String,
@@ -48,7 +53,8 @@ impl Event {
             Self::Writing { done, total } => Some(("Writing", Some((done, total)))),
             Self::Verifying { done, total } => Some(("Verifying", Some((done, total)))),
             Self::StartingFirmware => Some(("Starting the firmware", None)),
-            Self::Replug | Self::Retrying { .. } | Self::Detail(_) => None,
+            Self::Checking => Some(("Checking and starting the firmware", None)),
+            Self::Replug | Self::ReleaseKeys | Self::Retrying { .. } | Self::Detail(_) => None,
         }
     }
 }

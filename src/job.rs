@@ -338,7 +338,9 @@ fn flash(
     result.map_err(|error| {
         let needs_flash = matches!(
             error.keyboard,
-            KeyboardState::NeedsFlash | KeyboardState::FirstPageIncomplete
+            KeyboardState::NeedsFlash
+                | KeyboardState::FirstPageIncomplete
+                | KeyboardState::Unconfirmed
         );
         // The keyboard is in the bootloader now, which may change the button label.
         let action = Action::new(&firmware, Running::WchBootloader);

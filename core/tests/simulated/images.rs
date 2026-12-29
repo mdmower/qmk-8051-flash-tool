@@ -220,6 +220,51 @@ pub fn put_settings_slot(firmware: &mut [u8], sectors: usize, slot: usize, seque
     put(firmware, address + len - 16, &header);
 }
 
+/// Writes a CH555 settings slot (data followed by a 64-byte header) at `address`, writing the
+/// header only when `sequence` is given.
+pub fn put_ch555_slot(flash: &mut [u8], address: usize, data: &[u8], sequence: Option<u16>) {
+    put(flash, address, data);
+    let Some(sequence) = sequence else {
+        return;
+    };
+    let mut header = [0; 64];
+    header[..2].copy_from_slice(b"QE");
+    header[2..4].copy_from_slice(&sequence.to_le_bytes());
+    header[4..6].copy_from_slice(&settings_sum(data).to_le_bytes());
+    header[7..9].copy_from_slice(&SETTINGS_LAYOUT.to_le_bytes());
+    header[9] = (data.len() / 64) as u8;
+    header[6] = 0xFF - header.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+    header[63] = 0xA5;
+    put(flash, address + data.len(), &header);
+}
+
+/// Returns the settings that CH555 firmware would load from a 2048-byte store at `address`: the
+/// slot with a valid header and the higher sequence number (compared modulo 2^16).
+pub fn ch555_loaded_settings(flash: &[u8], address: usize) -> Option<Vec<u8>> {
+    const SIZE: usize = 2048;
+    let slot = |index: usize| {
+        let data = &flash[address + index * (SIZE + 64)..][..SIZE];
+        let header = &flash[address + index * (SIZE + 64) + SIZE..][..64];
+        let sum = header[..63]
+            .iter()
+            .fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+        let valid = header[..2] == *b"QE"
+            && header[63] == 0xA5
+            && sum == 0xFF
+            && header[7..9] == SETTINGS_LAYOUT.to_le_bytes()
+            && usize::from(header[9]) == SIZE / 64
+            && header[4..6] == settings_sum(data).to_le_bytes();
+        valid.then(|| (u16::from_le_bytes([header[2], header[3]]), data.to_vec()))
+    };
+    match (slot(0), slot(1)) {
+        (Some((first, data)), Some((second, _))) if (first.wrapping_sub(second) as i16) > 0 => {
+            Some(data)
+        }
+        (Some((_, data)), None) | (_, Some((_, data))) => Some(data),
+        (None, None) => None,
+    }
+}
+
 const UID: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x9A, 0xBC];
 
 pub fn ch555_chip(reads_after_jump: bool) -> Ch555 {

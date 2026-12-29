@@ -93,7 +93,7 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
-const LJMP: u8 = 0x02;
+pub(crate) const LJMP: u8 = 0x02;
 
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack

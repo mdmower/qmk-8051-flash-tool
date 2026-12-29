@@ -443,6 +443,8 @@ fn blocks_closing_while_the_flash_is_in_use() {
         (Event::Erasing, Closing::Blocked),
         (Event::Replug, Closing::AsksFirst),
         (Event::Erasing, Closing::Blocked),
+        (Event::Checking, Closing::AsksFirst),
+        (Event::ReleaseKeys, Closing::AsksFirst),
     ] {
         state.handle(Message::Event(event.clone()));
         assert_eq!(state.run().unwrap().closing(), closing, "{event:?}");

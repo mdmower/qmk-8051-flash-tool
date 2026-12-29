@@ -570,6 +570,8 @@ impl Run {
             | Event::Writing { .. }
             | Event::Verifying { .. } => Closing::Blocked,
             Event::Replug | Event::Retrying { .. } => Closing::AsksFirst,
+            // The app still needs to write the image if the keyboard reports an error.
+            Event::Checking | Event::ReleaseKeys => Closing::AsksFirst,
             Event::StartingFirmware => Closing::Allowed,
             // Reading only needs to finish if it goes through the bootloader.
             Event::Reading { .. } | Event::Detail(_) => self.closing,
@@ -586,6 +588,10 @@ impl Run {
             Event::Replug => {
                 self.step = "";
                 self.prompt = Some("Unplug the keyboard and plug it back in.".to_owned());
+            }
+            Event::ReleaseKeys => {
+                self.step = "";
+                self.prompt = Some("Release all keys on the keyboard.".to_owned());
             }
             Event::Retrying {
                 error,
