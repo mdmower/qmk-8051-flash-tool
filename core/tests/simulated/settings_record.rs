@@ -7,10 +7,9 @@ use flash_core::image::Format;
 use flash_core::settings::{self, SettingsError};
 
 use crate::images::{
-    SETTINGS_LAYOUT, SettingsRecord, ch555_qmk, ch555_running, filler, keyboard, put_settings_slot,
+    SettingsRecord, ch555_qmk, ch555_running, filler, keyboard, put_ch555_slot, put_settings_slot,
     sh68f90a_firmware, sinowealth_bootloader,
 };
-use crate::sim::ch555::Store;
 
 /// A settings file and firmware for the same keyboard.
 struct Saved {
@@ -40,13 +39,10 @@ fn k580() -> Saved {
     let id = keyboard("k580").qmk_id;
     let image = ch555_qmk(id, 0x3000);
     let eeprom = filler(2048, 5);
-    let mut world = ch555_running(&image, id, false);
-    world.ch555().store = Some(Store {
-        address: 0xDF80,
-        layout: SETTINGS_LAYOUT,
-        eeprom: eeprom.clone(),
-        changes: false,
-    });
+    let mut running = image.clone();
+    SettingsRecord::matching(&eeprom, 0xDF80).put(&mut running);
+    let mut world = ch555_running(&running, id, false);
+    put_ch555_slot(&mut world.ch555().flash, 0xDF80, &eeprom, Some(1));
     Saved {
         file: settings::back_up(&mut world, &mut |_| {}).unwrap().file,
         eeprom,

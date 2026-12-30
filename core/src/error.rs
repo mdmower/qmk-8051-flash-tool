@@ -33,14 +33,17 @@ pub enum Cause {
     BootloaderReturned,
     OtherKeyboard,
     InBootloader,
-    /// Flash cannot be read from CH555 keyboards once QMK replaces the stock firmware.
-    CannotReadFlash,
+    /// The CH555 keyboard's QMK firmware is too old to answer read requests.
+    OldFirmware,
     WrongFirmware,
     ReadsDiffer,
     NoQmkSettings,
-    NoStoreCommands,
     UnexpectedReply(String),
     Mismatch {
+        address: usize,
+    },
+    /// CH555 data flash contents do not match what was written.
+    DataFlashMismatch {
         address: usize,
     },
     Usb(io::Error),
@@ -121,9 +124,9 @@ impl fmt::Display for Cause {
             ),
             Self::OtherKeyboard => write!(f, "A different keyboard was plugged in"),
             Self::InBootloader => write!(f, "The keyboard is already in bootloader mode"),
-            Self::CannotReadFlash => write!(
+            Self::OldFirmware => write!(
                 f,
-                "This keyboard can only be backed up while running stock firmware"
+                "The firmware on this keyboard is too old for the app to read"
             ),
             Self::WrongFirmware => write!(f, "This firmware is for a different keyboard"),
             Self::ReadsDiffer => write!(f, "Reading the flash twice returned different data"),
@@ -131,11 +134,15 @@ impl fmt::Display for Cause {
                 f,
                 "The keyboard is running stock firmware, so it has no QMK settings to keep"
             ),
-            Self::NoStoreCommands => write!(f, "This firmware cannot back up its settings"),
             Self::UnexpectedReply(reply) => write!(f, "Unexpected reply: {reply}"),
             Self::Mismatch { address } => {
                 write!(f, "The flash does not match the image at 0x{address:04X}")
             }
+            Self::DataFlashMismatch { address } => write!(
+                f,
+                "The lighting and keyboard settings in data flash do not match what was written \
+                 at 0x{address:04X}"
+            ),
             Self::Usb(error) => write!(f, "USB error: {error}"),
         }
     }
@@ -198,6 +205,8 @@ pub enum KeyboardState {
     /// verification succeeded, replugging will start the firmware; otherwise, the keyboard will
     /// stay in the bootloader until another flash succeeds.
     Unconfirmed,
+    /// The firmware started, but CH555 data flash could not be verified against what was written.
+    Started,
 }
 
 #[derive(Debug)]
@@ -226,6 +235,10 @@ impl Error {
             KeyboardState::Unconfirmed => format!(
                 "The keyboard may not have finished checking the firmware. Unplug it and plug it \
                  back in. If it still doesn't work, {retry}"
+            ),
+            KeyboardState::Started => format!(
+                "The new firmware is running, but its lighting and keyboard settings may not be \
+                 the ones you chose. To write them again, {retry}"
             ),
         };
         let cause = self.cause.help().map(str::to_owned);

@@ -6,6 +6,12 @@ use crate::host::UsbId;
 /// Size of the firmware region. Data flash starts at this address, with the WCH bootloader
 /// above it.
 pub const CODE_SIZE: usize = 0xF000;
+/// Size of CH555 data flash, where QMK stores lighting and other keyboard settings. The
+/// bootloader's ERASE command leaves it untouched; it has separate erase and write commands.
+pub const DATA_FLASH_SIZE: usize = 0x400;
+/// Size of a QMK backup: the firmware region plus data flash. The WCH bootloader above data flash
+/// cannot be read.
+pub const BACKUP_SIZE: usize = CODE_SIZE + DATA_FLASH_SIZE;
 pub const FLASH_SIZE: usize = 0x10000;
 pub const PAGE: usize = 64;
 
@@ -26,29 +32,64 @@ pub struct Image {
     kind: Kind,
     data: Vec<u8>,
     usb_ids: Vec<UsbId>,
+    /// Data flash contents; only present in backups.
+    data_flash: Option<Vec<u8>>,
 }
 
 impl Image {
-    /// Validates a QMK image or a full-flash backup. A QMK image must be linked at address 0 and be
-    /// able to invoke the WCH bootloader; otherwise the keyboard could not be reflashed.
+    /// Parses and validates a QMK image, a QMK backup, or a full-flash backup. A QMK image must be
+    /// linked at address 0 and be able to invoke the WCH bootloader so the keyboard can still be
+    /// reflashed later.
     pub fn parse(bytes: &[u8]) -> Result<Self, ImageError> {
-        let kind = if bytes.len() == FLASH_SIZE {
-            if !is_jump(bytes[0]) {
-                return Err(ImageError::NoResetJump);
+        let kind = match bytes.len() {
+            FLASH_SIZE => {
+                if !is_jump(bytes[0]) {
+                    return Err(ImageError::NoResetJump);
+                }
+                Kind::Backup
             }
-            Kind::Backup
-        } else {
-            check_firmware(bytes)?;
-            Kind::Firmware
+            BACKUP_SIZE => {
+                check_firmware(&bytes[..CODE_SIZE])?;
+                Kind::Backup
+            }
+            _ => {
+                check_firmware(bytes)?;
+                Kind::Firmware
+            }
         };
         let mut data = bytes[..bytes.len().min(CODE_SIZE)].to_vec();
         data.resize(data.len().next_multiple_of(PAGE), 0);
         let usb_ids = usb_ids_in(&data);
+        let data_flash = bytes.get(CODE_SIZE..BACKUP_SIZE).map(<[u8]>::to_vec);
         Ok(Self {
             kind,
             data,
             usb_ids,
+            data_flash,
         })
+    }
+
+    /// Returns a copy of this image with `data` as its firmware region, or an error if the new
+    /// contents are not flashable.
+    pub(crate) fn with_data(&self, data: Vec<u8>) -> Result<Self, ImageError> {
+        if data.len() > CODE_SIZE || !data.len().is_multiple_of(PAGE) {
+            return Err(ImageError::Size(data.len()));
+        }
+        check_firmware(&data)?;
+        Ok(Self {
+            usb_ids: usb_ids_in(&data),
+            data,
+            ..self.clone()
+        })
+    }
+
+    /// Returns a copy of this image with `data_flash` replacing its data flash contents (or cleared
+    /// if `None`).
+    pub(crate) fn with_data_flash(&self, data_flash: Option<&[u8]>) -> Self {
+        Self {
+            data_flash: data_flash.map(<[u8]>::to_vec),
+            ..self.clone()
+        }
     }
 
     pub fn kind(&self) -> Kind {
@@ -57,6 +98,10 @@ impl Image {
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    pub fn data_flash(&self) -> Option<&[u8]> {
+        self.data_flash.as_deref()
     }
 
     pub fn usb_ids(&self) -> &[UsbId] {

@@ -2,9 +2,12 @@
 
 use std::time::Duration;
 
-use flash_core::image::ch555::{CODE_SIZE, FLASH_SIZE, Image, check_stock_backup};
+use flash_core::image::ch555::{
+    BACKUP_SIZE, CODE_SIZE, DATA_FLASH_SIZE, FLASH_SIZE, Image, check_stock_backup,
+};
 use flash_core::keyboard::CH555_STOCK_ID;
 use flash_core::protocol::{evision, stock, wch};
+use flash_core::settings::DataFlash;
 use flash_core::{Cause, Error, Event, KeyboardState, UsbId};
 use sha2::{Digest, Sha256};
 
@@ -12,7 +15,7 @@ use crate::images::{
     SettingsRecord, ch555_chip, ch555_loaded_settings, ch555_qmk, ch555_running, ch555_stock,
     filler, keyboard, put_ch555_slot,
 };
-use crate::sim::ch555::{crc_register, is_mismatch_at};
+use crate::sim::ch555::{RawRead, crc_register, is_mismatch_at};
 use crate::sim::{Chip, Request, World};
 use crate::{on_replug, pull_the_cable_at_every_request};
 
@@ -56,6 +59,7 @@ fn install(world: &World) -> Result<(), Error> {
     evision::install(
         &mut world.clone(),
         &image(),
+        &DataFlash::Keep,
         qmk_id(),
         &mut on_replug(world),
     )
@@ -65,6 +69,7 @@ fn update(world: &World) -> Result<(), Error> {
     wch::flash(
         &mut world.clone(),
         &image(),
+        &DataFlash::Keep,
         qmk_id(),
         &mut on_replug(world),
     )
@@ -122,11 +127,25 @@ fn no_replug(event: Event) {
 #[test]
 fn flashes_without_a_replug_through_the_checker() {
     let world = bootloader_world(false);
-    wch::flash(&mut world.clone(), &image(), qmk_id(), &mut no_replug).unwrap();
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut no_replug,
+    )
+    .unwrap();
     assert_runs_qmk(&world);
 
     let world = stock_world(false);
-    evision::install(&mut world.clone(), &image(), qmk_id(), &mut no_replug).unwrap();
+    evision::install(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut no_replug,
+    )
+    .unwrap();
     assert_runs_qmk(&world);
 }
 
@@ -149,6 +168,7 @@ fn falls_back_to_a_replug_after_an_error_from_the_checker() {
         wch::flash(
             &mut world.clone(),
             &image(),
+            &DataFlash::Keep,
             qmk_id(),
             &mut |event| match event {
                 // The checker writes the first page after this.
@@ -179,12 +199,18 @@ fn asks_to_release_held_keys_after_the_checker() {
     let world = bootloader_world(false);
     world.ch555().esc_held = 2;
     let mut releases = 0;
-    wch::flash(&mut world.clone(), &image(), qmk_id(), &mut |event| {
-        no_replug(event.clone());
-        if event == Event::ReleaseKeys {
-            releases += 1;
-        }
-    })
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut |event| {
+            no_replug(event.clone());
+            if event == Event::ReleaseKeys {
+                releases += 1;
+            }
+        },
+    )
     .unwrap();
     assert_eq!(releases, 2);
     assert_runs_qmk(&world);
@@ -208,6 +234,7 @@ fn needs_a_replug_if_the_image_uses_the_checker_space() {
     wch::flash(
         &mut world.clone(),
         &image,
+        &DataFlash::Keep,
         qmk_id(),
         &mut |event| match event {
             Event::Replug => events.schedule_replug(0, "1-1"),
@@ -253,7 +280,14 @@ fn moves_the_newest_settings_to_the_first_slot() {
 
         let world = bootloader_world(false);
         world.ch555().firmware.push((code.clone(), qmk_id()));
-        wch::flash(&mut world.clone(), &image, qmk_id(), &mut no_replug).unwrap();
+        wch::flash(
+            &mut world.clone(),
+            &image,
+            &DataFlash::Keep,
+            qmk_id(),
+            &mut no_replug,
+        )
+        .unwrap();
         let written = world.flash();
         assert!(written[..STORE] == flash[..STORE]);
         assert!(
@@ -385,6 +419,7 @@ fn restores_stock_firmware() {
         wch::flash(
             &mut world.clone(),
             &backup,
+            &DataFlash::Keep,
             CH555_STOCK_ID,
             &mut on_replug(&world),
         )
@@ -399,11 +434,17 @@ fn restores_stock_firmware() {
 fn accepts_a_replug_at_another_port() {
     let world = replug_world();
     let events = world.clone();
-    wch::flash(&mut world.clone(), &image(), qmk_id(), &mut |event| {
-        if event == Event::Replug {
-            events.schedule_replug(0, "2-4");
-        }
-    })
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut |event| {
+            if event == Event::Replug {
+                events.schedule_replug(0, "2-4");
+            }
+        },
+    )
     .unwrap();
     assert_runs_qmk(&world);
 }
@@ -417,12 +458,18 @@ fn does_not_write_to_another_keyboard_after_the_replug() {
     let other_flash = other.flash.clone();
     let events = world.clone();
     let other = std::cell::Cell::new(Some(other));
-    let error = wch::flash(&mut world.clone(), &image(), qmk_id(), &mut |event| {
-        if event == Event::Replug {
-            let index = events.add("1-9", Chip::Ch555(other.take().unwrap()));
-            events.schedule_replug(index, "1-1");
-        }
-    })
+    let error = wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut |event| {
+            if event == Event::Replug {
+                let index = events.add("1-9", Chip::Ch555(other.take().unwrap()));
+                events.schedule_replug(index, "1-1");
+            }
+        },
+    )
     .unwrap_err();
     assert!(matches!(error.cause, Cause::OtherKeyboard), "{error}");
     assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
@@ -432,7 +479,14 @@ fn does_not_write_to_another_keyboard_after_the_replug() {
 #[test]
 fn reports_a_missing_replug() {
     let world = replug_world();
-    let error = wch::flash(&mut world.clone(), &image(), qmk_id(), &mut |_| {}).unwrap_err();
+    let error = wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut |_| {},
+    )
+    .unwrap_err();
     assert!(matches!(error.cause, Cause::NotReplugged));
     assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
     world.replug();
@@ -506,4 +560,120 @@ fn refuses_several_keyboards() {
         assert_eq!(error.keyboard, KeyboardState::Unchanged);
     }
     assert_eq!(world.take_requests(), []);
+}
+
+fn data_flash() -> Vec<u8> {
+    filler(DATA_FLASH_SIZE, 11)
+}
+
+fn update_with(world: &World, data_flash: &DataFlash) -> Result<(), Error> {
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        data_flash,
+        qmk_id(),
+        &mut on_replug(world),
+    )
+}
+
+fn assert_runs_qmk_with(world: &World, data_flash: &[u8]) {
+    let flash = world.flash();
+    let (code, rest) = flash.split_at(CODE_SIZE);
+    let (written, empty) = code.split_at(image().data().len());
+    assert!(written == image().data());
+    assert!(empty.iter().all(|&byte| byte == 0));
+    assert!(rest[..DATA_FLASH_SIZE] == *data_flash);
+    assert!(rest[DATA_FLASH_SIZE..] == ch555_stock()[BACKUP_SIZE..]);
+    world.replug();
+    assert_eq!(world.usb_id(), Some(qmk_id()));
+}
+
+/// Counts the raw HID flash-read requests in `requests`.
+fn raw_reads(requests: &[Request]) -> usize {
+    let is_read = |request: &&Request| matches!(request, Request::Write(report) if report.len() == 33 && report[1] == 0x82);
+    requests.iter().filter(is_read).count()
+}
+
+#[test]
+fn writes_and_verifies_data_flash() {
+    let cases = [
+        (DataFlash::Write(data_flash()), data_flash()),
+        (DataFlash::Erase, vec![0; DATA_FLASH_SIZE]),
+    ];
+    for reads_after_jump in [true, false] {
+        for (data_flash, expected) in &cases {
+            let world = bootloader_world(reads_after_jump);
+            wch::flash(
+                &mut world.clone(),
+                &image(),
+                data_flash,
+                qmk_id(),
+                &mut no_replug,
+            )
+            .unwrap();
+            // When the bootloader cannot read flash, the firmware reads data flash back over raw
+            // HID: one probe request followed by 28-byte chunks.
+            let reads = raw_reads(&world.take_requests());
+            assert_eq!(reads, if reads_after_jump { 0 } else { 1 + 37 });
+            assert_runs_qmk_with(&world, expected);
+        }
+    }
+}
+
+#[test]
+fn reports_data_flash_that_does_not_match() {
+    let corrupt = CODE_SIZE + 0x20;
+    for (reads_after_jump, state) in [
+        (true, KeyboardState::NeedsFlash),
+        (false, KeyboardState::Started),
+    ] {
+        let world = bootloader_world(reads_after_jump);
+        world.ch555().corrupt_address = Some(corrupt);
+        let error = update_with(&world, &DataFlash::Write(data_flash())).unwrap_err();
+        let Cause::DataFlashMismatch { address } = error.cause else {
+            panic!("{error}");
+        };
+        assert!((address..address + 56).contains(&corrupt), "{error}");
+        assert_eq!(error.keyboard, state);
+    }
+}
+
+#[test]
+fn does_not_check_data_flash_with_firmware_that_cannot_read_it() {
+    let world = bootloader_world(false);
+    world.ch555().raw_read = RawRead::NoReply;
+    let mut details = Vec::new();
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Write(data_flash()),
+        qmk_id(),
+        &mut |event| {
+            if let Event::Detail(detail) = event {
+                details.push(detail);
+            }
+        },
+    )
+    .unwrap();
+    assert!(details.iter().any(|detail| detail.contains("not checked")));
+    assert_runs_qmk_with(&world, &data_flash());
+}
+
+#[test]
+fn data_flash_write_recovers_from_a_pulled_cable() {
+    let write = |world: &World| update_with(world, &DataFlash::Write(data_flash()));
+    let retry = |world: &World| {
+        if world.usb_id() == Some(qmk_id()) {
+            world.press_fn_esc();
+        }
+        write(world)
+    };
+    for reads_after_jump in [true, false] {
+        pull_the_cable_at_every_request(
+            &|| bootloader_world(reads_after_jump),
+            &write,
+            &retry,
+            &|world| assert_runs_qmk_with(world, &data_flash()),
+        );
+    }
 }

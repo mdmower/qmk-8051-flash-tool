@@ -15,9 +15,9 @@ use crate::failure::Failure;
 use crate::screen::Ui;
 use images::{
     SettingsRecord, ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, intel_hex,
-    k580_release, keyboard, put_settings_slot, sh68f90a_firmware, sh68f90a_running,
+    k580_release, keyboard, put_ch555_slot, put_settings_slot, sh68f90a_firmware, sh68f90a_running,
 };
-use sim::ch555::Store;
+use sim::ch555::RawRead;
 use sim::{Chip, Fault, World};
 
 #[allow(dead_code)]
@@ -309,16 +309,22 @@ fn keeps_sh68f90a_settings() {
     }
 }
 
+/// Creates a K580 running QMK (with saved settings and lighting) that can also run `k580_image()`.
+fn k580_with_settings() -> World {
+    let mut running = k580_image();
+    SettingsRecord::matching(&filler(2048, 5), 0xDF80).put(&mut running);
+    let world = ch555_running(&running, id("k580"), false);
+    world.ch555().firmware.push((k580_image(), id("k580")));
+    put_ch555_slot(&mut world.ch555().flash, 0xDF80, &filler(2048, 5), Some(1));
+    world.ch555().flash[DATA_FLASH].copy_from_slice(&filler(0x400, 6));
+    world
+}
+
+const DATA_FLASH: std::ops::Range<usize> = 0xF000..0xF400;
+
 #[test]
 fn keeps_ch555_settings() {
-    let world = ch555_running(&k580_image(), id("k580"), false);
-    world.ch555().store = Some(Store {
-        address: 0xDF80,
-        layout: 0x0125,
-        eeprom: filler(2048, 5),
-        changes: false,
-    });
-    let mut setup = Setup::new(world);
+    let mut setup = Setup::new(k580_with_settings());
     let options = FlashOptions {
         keep_settings: true,
         ..setup.options(&k580_image())
@@ -335,6 +341,30 @@ fn keeps_ch555_settings() {
     };
     setup.flash(&options).unwrap();
     assert!(setup.world.flash()[0xDF80..0xDF80 + 2048] == filler(2048, 5));
+}
+
+#[test]
+fn writes_the_lighting_that_goes_with_the_settings() {
+    let mut backup = k580_with_settings().flash()[..0xF400].to_vec();
+    backup[DATA_FLASH].copy_from_slice(&filler(0x400, 8));
+    let erased = vec![0; 0x400];
+    for (image, keep_settings, settings, expected) in [
+        (k580_image(), false, None, &erased),
+        (k580_image(), true, None, &filler(0x400, 6)),
+        (k580_image(), false, Some(&backup), &filler(0x400, 8)),
+        (backup.clone(), false, None, &filler(0x400, 8)),
+        (ch555_stock(), false, None, &erased),
+    ] {
+        let mut setup = Setup::new(k580_with_settings());
+        let options = FlashOptions {
+            keep_settings,
+            settings: settings.map(|file| setup.file("settings.bin", file)),
+            yes: true,
+            ..setup.options(&image)
+        };
+        setup.flash(&options).unwrap();
+        assert!(setup.world.flash()[DATA_FLASH] == **expected);
+    }
 }
 
 #[test]
@@ -454,6 +484,8 @@ fn backup_does_not_replace_a_file() {
 #[test]
 fn a_failed_backup_leaves_no_file() {
     let setup = Setup::new(ch555_running(&k580_image(), id("k580"), false));
+    // Simulate firmware too old to answer read requests.
+    setup.world.ch555().raw_read = RawRead::NoReply;
     let file = setup.folder.path().join("backup.bin");
     let mut ui = FakeUi::new(&setup.world);
     commands::back_up(&mut setup.world.clone(), &file, &mut ui).unwrap_err();

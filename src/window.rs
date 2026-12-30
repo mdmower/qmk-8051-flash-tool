@@ -13,6 +13,7 @@ use eframe::egui::{
     self, Align, Button, CentralPanel, ComboBox, Frame, Id, Label, Layout, Modal, Panel,
     ProgressBar, RichText, ScrollArea, TextEdit, Ui, Vec2, ViewportCommand, vec2,
 };
+use flash_core::image::Kind;
 use flash_core::{Cause, Connected, DriverProblem, Running};
 use rfd::FileDialog;
 
@@ -23,7 +24,7 @@ use flash_device::udev::{self, InstallError};
 
 pub const SIZE: Vec2 = vec2(620.0, 440.0);
 const DETAILS_HEIGHT: f32 = 200.0;
-const LABEL_WIDTH: f32 = 76.0;
+const LABEL_WIDTH: f32 = 84.0;
 const BUTTON_WIDTH: f32 = 96.0;
 const FLASH_BUTTON_WIDTH: f32 = 170.0;
 const DRIVER_STEPS: &str = "Driver steps...";
@@ -368,9 +369,11 @@ impl Window {
         }
         row(ui, "Settings", |ui, label| {
             let current = self.state.settings();
+            let backup = "Settings in this backup";
             let keep = "Keep current settings";
             let reset = "Reset to defaults";
             let text = match &current {
+                Settings::Backup => backup.to_owned(),
                 Settings::Keep => keep.to_owned(),
                 Settings::Reset => reset.to_owned(),
                 Settings::File(path) => {
@@ -378,21 +381,29 @@ impl Window {
                     format!("Load {}", name.display())
                 }
             };
+            let is_backup = self
+                .state
+                .firmware()
+                .is_some_and(|firmware| firmware.kind() == Kind::Backup);
             let can_keep = self.state.can_keep_settings();
+            let keep_blocker = self.state.keep_blocker().map(str::to_owned);
             let mut opens_file = false;
             ComboBox::from_id_salt("settings")
                 .width(ui.available_width())
                 .selected_text(text)
                 .show_ui(ui, |ui| {
-                    let mut option = |text, settings: Settings| {
+                    let mut option = |ui: &mut Ui, text, settings: Settings| {
                         if ui.selectable_label(current == settings, text).clicked() {
                             self.state.select_settings(settings);
                         }
                     };
-                    if can_keep {
-                        option(keep, Settings::Keep);
+                    if is_backup {
+                        option(ui, backup, Settings::Backup);
                     }
-                    option(reset, Settings::Reset);
+                    if can_keep || keep_blocker.is_some() {
+                        ui.add_enabled_ui(can_keep, |ui| option(ui, keep, Settings::Keep));
+                    }
+                    option(ui, reset, Settings::Reset);
                     let is_file = matches!(current, Settings::File(_));
                     opens_file = ui
                         .selectable_label(is_file, "Load from a file...")
@@ -404,21 +415,23 @@ impl Window {
                 let folder = self.state.folder.clone();
                 self.ask(ui.ctx(), frame, |dialog| {
                     dialog
-                        .set_title("Open saved settings")
+                        .set_title("Open a backup with the settings to load")
                         .set_directory(folder)
-                        .add_filter("Saved settings", &["bin"])
+                        .add_filter("Backups", &["bin"])
                         .pick_file()
                         .map(Choice::Settings)
                 });
             }
             if let Some(error) = self.state.settings_error() {
                 ui.colored_label(ui.visuals().error_fg_color, error);
+            } else if let Some(reason) = keep_blocker {
+                ui.label(RichText::new(reason).weak());
             }
         });
     }
 
     fn folder(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        row(ui, "Save to", |ui, _| {
+        row(ui, "Backup folder", |ui, _| {
             let folder = self.state.folder.display().to_string();
             if field_with_button(ui, &folder, "Change...") {
                 self.ask(ui.ctx(), frame, |dialog| {

@@ -39,10 +39,11 @@ enum Command {
         /// Release zip, firmware image, or backup (.zip, .bin, or .hex)
         file: PathBuf,
     },
-    /// Save a copy of the keyboard's flash memory
+    /// Save the keyboard's flash memory to a file
     ///
-    /// The saved file can be flashed later to restore the keyboard. CH555 keyboards can only be
-    /// backed up while running stock firmware.
+    /// You can flash the saved file later to restore the keyboard. The keyboard must be running
+    /// firmware, not a bootloader. On CH555 keyboards running QMK, the firmware reads flash itself,
+    /// so keyboards on older qmk-8051 releases without flash-read support cannot be backed up.
     Backup {
         /// Path for the new backup file
         file: PathBuf,
@@ -69,11 +70,11 @@ struct FlashArgs {
     keymap: Option<String>,
     /// Keep the keyboard's QMK settings
     ///
-    /// Supported on SH68F90A keyboards and the K580's `macro` keymap. A copy of the settings is
-    /// also saved to the current folder.
+    /// Also saves a backup containing those settings to the current folder. Without this option or
+    /// --settings, the keyboard resets to defaults unless FILE is a backup with its own settings.
     #[arg(long)]
     keep_settings: bool,
-    /// Restore settings from a file saved by --keep-settings
+    /// Load settings from a QMK backup
     #[arg(long, value_name = "FILE", conflicts_with = "keep_settings")]
     settings: Option<PathBuf>,
     /// Skip backing up the stock firmware (needed to restore it later)

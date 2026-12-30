@@ -58,6 +58,11 @@ fn put(flash: &mut [u8], address: usize, data: &[u8]) {
     flash[address..address + data.len()].copy_from_slice(data);
 }
 
+/// Embeds QMK's build timestamp (present only in VIA keymaps) into `image`.
+pub fn put_build_date(image: &mut [u8], date: &str) {
+    put(image, 0x0400, format!("{date}-16:41:07").as_bytes());
+}
+
 pub fn ch555_qmk(id: UsbId, len: usize) -> Vec<u8> {
     let mut image = filler(len, u32::from(id.product));
     put(&mut image, 0, &[0x02, 0x01, 0x00]);

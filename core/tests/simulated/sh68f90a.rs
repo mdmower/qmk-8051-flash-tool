@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use flash_core::firmware::{self, Firmware};
 use flash_core::image::Format;
 use flash_core::image::sh68f90a::{FIRMWARE_SIZE, Image};
 use flash_core::protocol::sinowealth;
@@ -200,39 +201,61 @@ fn copies_the_newest_settings_slot() {
     ];
     for (slots, newest) in cases {
         let backup = backup_with_slots(&slots);
-        let merged = settings::sh68f90a::merge(&image(), &backup).unwrap();
+        let merged = merge(&qmk(), &backup).unwrap();
         let len = slots[0].0 * 512;
         let start = 0xEE00 - 2 * len;
-        assert!(merged.firmware()[start..start + len] == backup[newest..newest + len]);
-        let mut rest = merged.firmware().to_vec();
+        assert!(merged[start..start + len] == backup[newest..newest + len]);
+        let mut rest = merged;
         rest[start..start + len].fill(0);
         assert!(rest == qmk());
     }
 }
 
+/// Merges settings from `backup` into `firmware` and returns the resulting firmware region.
+fn merge(firmware: &[u8], backup: &[u8]) -> Result<Vec<u8>, SettingsError> {
+    let firmware = Firmware::parse(firmware, Format::Binary).unwrap();
+    let merged = settings::merge(&firmware, backup)?;
+    let firmware::Image::Sh68f90a(image) = merged.image() else {
+        panic!("not an SH68F90A image");
+    };
+    Ok(image.firmware().to_vec())
+}
+
 #[test]
 fn rejects_settings_it_cannot_copy() {
-    let merge = |image: &Image, backup: &[u8]| settings::sh68f90a::merge(image, backup);
     assert_eq!(
-        merge(&image(), &backup_with_slots(&[])),
+        merge(&qmk(), &backup_with_slots(&[])),
         Err(SettingsError::NotSaved)
     );
 
     let mut damaged = backup_with_slots(&[(4, 0, 7)]);
     damaged[0xE000] ^= 1;
-    assert_eq!(merge(&image(), &damaged), Err(SettingsError::NotSaved));
+    assert_eq!(merge(&qmk(), &damaged), Err(SettingsError::NotSaved));
 
-    let large = Image::parse(&sh68f90a_firmware(qmk_id(), 0xE000), Format::Binary).unwrap();
+    let large = sh68f90a_firmware(qmk_id(), 0xE000);
     assert_eq!(
         merge(&large, &backup_with_slots(&[(4, 0, 7)])),
         Err(SettingsError::Overlap)
     );
 
     let two_stores = backup_with_slots(&[(4, 0, 7), (1, 1, 3)]);
-    assert_eq!(merge(&image(), &two_stores), Err(SettingsError::TwoStores));
+    assert_eq!(merge(&qmk(), &two_stores), Err(SettingsError::TwoStores));
 
-    assert!(matches!(
-        merge(&image(), &[]),
-        Err(SettingsError::Backup(_))
-    ));
+    assert_eq!(merge(&qmk(), &[]), Err(SettingsError::NotSettings));
+    assert_eq!(merge(&qmk(), &qmk()), Err(SettingsError::NotSettings));
+}
+
+#[test]
+fn replaces_the_settings_in_a_backup() {
+    let backup = backup_with_slots(&[(4, 1, 7)]);
+    let other = backup_with_slots(&[(4, 0, 9)]);
+    let merged = merge(&backup, &other).unwrap();
+    assert!(merged == other[..FIRMWARE_SIZE]);
+
+    let firmware = Firmware::parse(&backup, Format::Binary).unwrap();
+    let reset = settings::reset(&firmware).unwrap();
+    let firmware::Image::Sh68f90a(image) = reset.image() else {
+        panic!("not an SH68F90A image");
+    };
+    assert!(image.firmware() == qmk());
 }

@@ -10,26 +10,35 @@ use std::thread;
 use std::time::Duration;
 
 use flash_core::recording::{Log, RecordingHost};
-use flash_core::{Connected, Event, Host, connected, settings};
+use flash_core::{Cause, Connected, Event, Host, connected, operation};
 
 use crate::job::{self, Cancel, Job, Monitor, Stage, Stop};
 
 /// How often to poll for connected keyboards between jobs.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Limits how long a keymap without raw HID blocks the thread.
-const SETTINGS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub enum Command {
     Run(Job),
-    /// Checks whether the keyboard's firmware supports reading its settings.
-    CheckSettings(Connected),
+    /// Check whether the keyboard can be backed up and its settings read.
+    CheckReadable(Connected),
+}
+
+/// Outcome of checking whether a keyboard's flash can be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Readable {
+    Yes,
+    /// The keyboard is running QMK firmware too old to answer read requests.
+    OldFirmware,
+    No(String),
 }
 
 #[derive(Debug)]
 pub enum Message {
     /// Sent when a keyboard connects or disconnects, and after every job.
     Keyboards(Vec<Connected>),
-    KeepsSettings(Connected, bool),
+    Readable(Connected, Readable),
     Stages(Vec<Stage>),
     Start(Stage),
     Event(Event),
@@ -155,11 +164,15 @@ fn work(
                 reporter.send(Message::Finished(result));
                 keyboards = None;
             }
-            Ok(Command::CheckSettings(keyboard)) => {
-                let mut host = new_host(Some(SETTINGS_CHECK_TIMEOUT));
+            Ok(Command::CheckReadable(keyboard)) => {
+                let mut host = new_host(Some(READ_CHECK_TIMEOUT));
                 let mut host = RecordingHost::new(host.as_mut(), log.clone());
-                let keeps_settings = settings::can_back_up(&mut host, &keyboard);
-                reporter.send(Message::KeepsSettings(keyboard, keeps_settings));
+                let readable = match operation::check_backup(&mut host, &keyboard) {
+                    Ok(()) => Readable::Yes,
+                    Err(Cause::OldFirmware) => Readable::OldFirmware,
+                    Err(cause) => Readable::No(cause.to_string()),
+                };
+                reporter.send(Message::Readable(keyboard, readable));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,

@@ -1,86 +1,193 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use flash_core::image::ch555::Image;
-use flash_core::settings::{self, SettingsError, ch555};
-use flash_core::{Cause, UsbId, connected};
+//! Tests for reading QMK settings from CH555 keyboards and merging them into new firmware.
 
-use crate::images::{ch555_qmk, ch555_running, filler, keyboard, settings_sum};
+use flash_core::firmware::{Firmware, Image};
+use flash_core::image::ch555::{BACKUP_SIZE, CODE_SIZE};
+use flash_core::image::{Format, Kind};
+use flash_core::settings::{self, DataFlash, SettingsError};
+use flash_core::{Cause, UsbId, connected, operation};
+
+use crate::images::{
+    SettingsRecord, ch555_loaded_settings, ch555_qmk, ch555_running, filler, keyboard,
+    put_build_date, put_ch555_slot,
+};
 use crate::sim::World;
-use crate::sim::ch555::Store;
+use crate::sim::ch555::RawRead;
 
-const STORE_ADDRESS: u16 = 0xDF80;
-const LAYOUT: u16 = 0x0125;
+const STORE: usize = 0xDF80;
+/// EEPROM offset of VIA's build date.
+const VIA_MAGIC: usize = 37;
+const ARRANGEMENT: u32 = 0xE121_2111;
 
 fn id() -> UsbId {
     keyboard("k580").qmk_id
 }
 
-fn macro_world() -> World {
-    let world = ch555_running(&ch555_qmk(id(), 0x3000), id(), false);
-    world.ch555().store = Some(Store {
-        address: STORE_ADDRESS,
-        layout: LAYOUT,
-        eeprom: filler(2048, 5),
-        changes: false,
-    });
+fn eeprom() -> Vec<u8> {
+    let mut eeprom = filler(2048, 5);
+    eeprom[VIA_MAGIC..VIA_MAGIC + 3].copy_from_slice(&[0x26, 0x12, 0x19]);
+    eeprom
+}
+
+/// Builds a `via` image with the given build `date` and VIA layout `arrangement`.
+fn via_image(date: &str, arrangement: u32) -> Vec<u8> {
+    let mut image = ch555_qmk(id(), 0x3000);
+    let mut record = SettingsRecord::matching(&eeprom(), STORE as u16);
+    record.arrangement = arrangement;
+    record.via_magic = VIA_MAGIC as u16;
+    record.put(&mut image);
+    put_build_date(&mut image, date);
+    image
+}
+
+/// Creates a simulated keyboard running `image` with saved settings in both the EEPROM store and
+/// data flash.
+fn running(image: &[u8]) -> World {
+    let world = ch555_running(image, id(), false);
+    put_ch555_slot(&mut world.ch555().flash, STORE, &eeprom(), Some(1));
     world
 }
 
-#[test]
-fn reads_and_merges_settings() {
-    let world = macro_world();
-    let settings = ch555::read(&mut world.clone()).unwrap();
-    let image = Image::parse(&ch555_qmk(id(), 0x9E16)).unwrap();
-    let merged = ch555::merge(&image, &settings).unwrap();
+fn back_up(world: &World) -> Vec<u8> {
+    operation::back_up(&mut world.clone(), &mut |_| {})
+        .unwrap()
+        .flash
+}
 
-    let data = merged.data();
-    let store = usize::from(STORE_ADDRESS);
-    assert!(data[..image.data().len()] == *image.data());
-    assert!(data[image.data().len()..store].iter().all(|&b| b == 0));
-    assert!(data[store..store + 2048] == filler(2048, 5));
-    let header = &data[store + 2048..];
-    assert_eq!(header.len(), 64);
-    assert_eq!(header[..4], *b"QE\x01\x00");
-    assert_eq!(header[4..6], settings_sum(&filler(2048, 5)).to_le_bytes());
-    assert_eq!(header[7..10], [0x25, 0x01, 32]);
-    assert_eq!(header[63], 0xA5);
-    let sum = header[..63].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
-    assert_eq!(sum, 0xFF);
+fn firmware(image: &[u8]) -> Firmware {
+    Firmware::parse(image, Format::Binary).unwrap()
+}
+
+fn data(firmware: &Firmware) -> &[u8] {
+    let Image::Ch555(image) = firmware.image() else {
+        panic!("not a CH555 image");
+    };
+    image.data()
+}
+
+/// Returns the settings that `firmware` would load, if any.
+fn loaded(firmware: &Firmware) -> Option<Vec<u8>> {
+    let mut flash = data(firmware).to_vec();
+    flash.resize(CODE_SIZE, 0);
+    ch555_loaded_settings(&flash, STORE)
 }
 
 #[test]
-fn rejects_settings_that_change_between_reads() {
-    let world = macro_world();
-    world.ch555().store.as_mut().unwrap().changes = true;
-    let error = ch555::read(&mut world.clone()).unwrap_err();
+fn backs_up_code_and_data_flash() {
+    let world = running(&via_image("2026-12-19", ARRANGEMENT));
+    let keyboard = connected::find(&mut world.clone()).unwrap();
+    operation::check_backup(&mut world.clone(), &keyboard).unwrap();
+    let backup = back_up(&world);
+    assert!(backup == world.flash()[..BACKUP_SIZE]);
+    let backup = firmware(&backup);
+    assert_eq!((backup.kind(), backup.is_qmk()), (Kind::Backup, true));
+    assert_eq!(world.usb_id(), Some(id()));
+}
+
+#[test]
+fn rereads_settings_saved_during_a_backup() {
+    for address in [CODE_SIZE + 0x10, STORE + 0x10] {
+        let world = running(&via_image("2026-12-19", ARRANGEMENT));
+        world.ch555().saves_during_read = Some((address, 1));
+        let backup = back_up(&world);
+        assert!(backup == world.flash()[..BACKUP_SIZE]);
+    }
+
+    let world = running(&via_image("2026-12-19", ARRANGEMENT));
+    world.ch555().saves_during_read = Some((CODE_SIZE, 10));
+    let error = operation::back_up(&mut world.clone(), &mut |_| {})
+        .err()
+        .unwrap();
     assert!(matches!(error.cause, Cause::ReadsDiffer), "{error}");
 }
 
 #[test]
-fn knows_which_keymaps_can_back_up_settings() {
-    let with_commands = macro_world();
-    let without_commands = ch555_running(&ch555_qmk(id(), 0x3000), id(), false);
-    for (mut world, expected) in [(with_commands, true), (without_commands, false)] {
-        let keyboard = connected::find(&mut world).unwrap();
-        assert_eq!(settings::can_back_up(&mut world, &keyboard), expected);
+fn detects_firmware_too_old_to_read() {
+    for raw_read in [RawRead::NoReply, RawRead::RefusedWithEcho, RawRead::Refused] {
+        let world = running(&ch555_qmk(id(), 0x3000));
+        world.ch555().raw_read = raw_read;
+        let keyboard = connected::find(&mut world.clone()).unwrap();
+        let result = operation::check_backup(&mut world.clone(), &keyboard);
+        assert!(matches!(result, Err(Cause::OldFirmware)), "{raw_read:?}");
+        let error = operation::back_up(&mut world.clone(), &mut |_| {})
+            .err()
+            .unwrap();
+        assert!(matches!(error.cause, Cause::OldFirmware), "{raw_read:?}");
     }
 }
 
 #[test]
-fn reports_firmware_without_store_commands() {
-    let world = ch555_running(&ch555_qmk(id(), 0x3000), id(), false);
-    let error = ch555::read(&mut world.clone()).unwrap_err();
-    assert!(matches!(error.cause, Cause::NoStoreCommands));
+fn keeps_the_via_layout_if_the_new_firmware_stores_it_the_same_way() {
+    let file = back_up(&running(&via_image("2026-12-19", ARRANGEMENT)));
+    let new = firmware(&via_image("2026-12-28", ARRANGEMENT));
+    let merged = settings::merge(&new, &file).unwrap();
+    let mut expected = eeprom();
+    expected[VIA_MAGIC + 2] = 0x28;
+    assert_eq!(loaded(&merged), Some(expected));
+    assert!(data(&merged)[..0x3000] == *data(&new));
+    assert_eq!(settings::notices(&merged, &file), Vec::<&str>::new());
+
+    // Different arrangement, or a saved date that does not match the firmware that wrote the
+    // layout.
+    let other = firmware(&via_image("2026-12-28", ARRANGEMENT ^ 1));
+    let file_from_other_build = back_up(&running(&via_image("2026-12-20", ARRANGEMENT)));
+    for (new, file) in [(&other, &file), (&new, &file_from_other_build)] {
+        let merged = settings::merge(new, file).unwrap();
+        assert_eq!(loaded(&merged), Some(eeprom()));
+        assert!(settings::via_resets_layout(&merged, file));
+    }
 }
 
 #[test]
-fn rejects_images_that_cannot_hold_the_settings() {
-    let settings = ch555::read(&mut macro_world()).unwrap();
-    let large = Image::parse(&ch555_qmk(id(), usize::from(STORE_ADDRESS) + 1)).unwrap();
-    assert_eq!(ch555::merge(&large, &settings), Err(SettingsError::Overlap));
-    let other = Image::parse(&ch555_qmk(keyboard("k582").qmk_id, 0x3000)).unwrap();
+fn copies_only_data_flash_from_a_keymap_without_a_store() {
+    let world = ch555_running(&ch555_qmk(id(), 0x3000), id(), false);
+    let file = back_up(&world);
+    let new = firmware(&via_image("2026-12-28", ARRANGEMENT));
+    let merged = settings::merge(&new, &file).unwrap();
+    assert!(data(&merged) == data(&new));
+    let data_flash = world.flash()[CODE_SIZE..BACKUP_SIZE].to_vec();
+    assert_eq!(settings::data_flash(&merged), DataFlash::Write(data_flash));
+}
+
+#[test]
+fn replaces_the_settings_in_a_backup() {
+    let world = running(&via_image("2026-12-19", ARRANGEMENT));
+    let backup = firmware(&back_up(&world));
+    let reset = settings::reset(&backup).unwrap();
+    assert_eq!(reset.kind(), Kind::Backup);
+    assert!(data(&reset)[..0x3000] == world.flash()[..0x3000]);
+    assert!(data(&reset)[0x3000..].iter().all(|&byte| byte == 0));
+    let data_flash = world.flash()[CODE_SIZE..BACKUP_SIZE].to_vec();
+    assert_eq!(settings::data_flash(&backup), DataFlash::Write(data_flash));
+    assert_eq!(settings::data_flash(&reset), DataFlash::Erase);
+
+    // Firmware ignores settings that do not begin with its EEPROM magic number.
+    let mut other = eeprom();
+    other[100..200].copy_from_slice(&filler(100, 9));
+    put_ch555_slot(&mut world.ch555().flash, STORE, &other, None);
+    put_ch555_slot(&mut world.ch555().flash, STORE + 2048 + 64, &other, Some(2));
+    let merged = settings::merge(&backup, &back_up(&world)).unwrap();
+    assert_eq!(merged.kind(), Kind::Backup);
+    assert_eq!(loaded(&merged), Some(other));
+}
+
+#[test]
+fn rejects_settings_it_cannot_copy() {
+    let file = back_up(&running(&via_image("2026-12-19", ARRANGEMENT)));
+    let image = via_image("2026-12-28", ARRANGEMENT);
     assert_eq!(
-        ch555::merge(&other, &settings),
-        Err(SettingsError::OtherKeyboard)
+        settings::merge(&firmware(&image), &image).err(),
+        Some(SettingsError::NotSettings)
+    );
+    let large = firmware(&ch555_qmk(id(), STORE + 64));
+    assert_eq!(
+        settings::merge(&large, &file).err(),
+        Some(SettingsError::Overlap)
+    );
+    let other = firmware(&ch555_qmk(keyboard("k582").qmk_id, 0x3000));
+    assert_eq!(
+        settings::merge(&other, &file).err(),
+        Some(SettingsError::OtherKeyboard)
     );
 }

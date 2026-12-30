@@ -9,6 +9,7 @@ use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{HidChannel, HidDevice, Host, UsbDevice, UsbId, find_only, wait_at_port};
 use crate::image::ch555::Image;
 use crate::keyboard::CH555_STOCK_ID;
+use crate::settings::DataFlash;
 
 pub const BOOTLOADER_ID: UsbId = UsbId::new(0x0c45, 0x7687);
 
@@ -40,6 +41,7 @@ const PACKET_GAP: Duration = Duration::from_millis(30);
 pub fn install(
     host: &mut dyn Host,
     image: &Image,
+    data_flash: &DataFlash,
     firmware_id: UsbId,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
@@ -53,7 +55,7 @@ pub fn install(
         flash_stepping_stone(host, &device, report)
             .map_err(|cause| cause.with(KeyboardState::NeedsFlash))?;
     }
-    wch::flash(host, image, firmware_id, report).map_err(|mut error| {
+    wch::flash(host, image, data_flash, firmware_id, report).map_err(|mut error| {
         if replaces_evision && error.keyboard == KeyboardState::Unchanged {
             error.keyboard = KeyboardState::NeedsFlash;
         }

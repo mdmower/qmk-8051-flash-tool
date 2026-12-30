@@ -6,6 +6,7 @@ use std::time::Duration;
 use flash_core::files::NewFile;
 use flash_core::image::ch555;
 use flash_core::keyboard::any_of;
+use flash_core::settings::DataFlash;
 use flash_core::{
     Cause, Connected, DriverProblem, Firmware, FirmwareFile, Host, Mcu, Running, connected,
     operation, settings,
@@ -142,7 +143,14 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         ui.ask_for_bootloader();
         wait_for_bootloader(host);
     }
-    let result = operation::flash(host, &firmware, &mut |event| ui.event(event));
+    let data_flash = if options.keep_settings {
+        DataFlash::Keep
+    } else {
+        settings::data_flash(&firmware)
+    };
+    let result = operation::flash(host, &firmware, &data_flash, &mut |event| {
+        ui.event(event);
+    });
     ui.finish();
     result.map_err(|error| {
         Failure::flash(&error, &retry_command(options, settings_file.as_deref()))

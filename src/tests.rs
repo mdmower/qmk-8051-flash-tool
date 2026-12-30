@@ -2,6 +2,7 @@
 
 //! Tests jobs and the window against the simulated keyboards from `flash-core`.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,8 +25,9 @@ use crate::window::{Choice, DriverChecker, Window};
 use crate::worker::{Message, Worker};
 use images::{
     SettingsRecord, ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, k580_release,
-    keyboard, put_settings_slot, sh68f90a_firmware, sh68f90a_running,
+    keyboard, put_ch555_slot, put_settings_slot, sh68f90a_firmware, sh68f90a_running,
 };
+use sim::ch555::RawRead;
 use sim::{Chip, Fault, World};
 
 #[allow(dead_code)]
@@ -167,6 +169,20 @@ fn k580_with_qmk() -> World {
     ch555_running(&k580_image(), id("k580"), false)
 }
 
+/// Creates a K580 running QMK (with saved settings and lighting) that can also run `k580_image()`.
+fn k580_with_settings() -> World {
+    let mut running = k580_image();
+    SettingsRecord::matching(&filler(2048, 5), 0xDF80).put(&mut running);
+    let world = ch555_running(&running, id("k580"), false);
+    world.ch555().firmware.push((k580_image(), id("k580")));
+    put_ch555_slot(&mut world.ch555().flash, 0xDF80, &filler(2048, 5), Some(1));
+    world.ch555().flash[DATA_FLASH].copy_from_slice(&filler(0x400, 6));
+    world
+}
+
+const K580_STORE: std::ops::Range<usize> = 0xDF80..0xE7C0;
+const DATA_FLASH: std::ops::Range<usize> = 0xF000..0xF400;
+
 fn k668_image(build_date: &str) -> Vec<u8> {
     let mut image = sh68f90a_firmware(id("k668"), 0x8000);
     let timestamp = format!("{build_date}-12:34:56");
@@ -268,6 +284,42 @@ fn keeps_settings() {
         assert_eq!(setup.monitor.warnings.len(), warnings);
         assert!(setup.saved_names()[0].starts_with("k668_settings_"));
     }
+}
+
+#[test]
+fn keeps_or_resets_ch555_settings_and_lighting() {
+    for (settings, data_flash) in [
+        (Settings::Keep, filler(0x400, 6)),
+        (Settings::Reset, vec![0; 0x400]),
+    ] {
+        let mut setup = Setup::new(k580_with_settings());
+        let before = setup.world.flash();
+        let job = Flash {
+            settings: settings.clone(),
+            ..setup.flash_job("k580", &k580_image())
+        };
+        setup.flash(job).unwrap();
+        let flash = setup.world.flash();
+        assert_eq!(
+            flash[K580_STORE] == before[K580_STORE],
+            settings == Settings::Keep
+        );
+        assert!(flash[DATA_FLASH] == data_flash);
+    }
+}
+
+#[test]
+fn restores_the_settings_and_lighting_in_a_backup() {
+    let mut setup = Setup::new(k580_with_settings());
+    let backup = setup.world.flash()[..0xF400].to_vec();
+    setup.world.ch555().flash[K580_STORE].fill(0);
+    setup.world.ch555().flash[DATA_FLASH].fill(0);
+    let job = Flash {
+        settings: Settings::Backup,
+        ..setup.flash_job("k580", &backup)
+    };
+    setup.flash(job).unwrap();
+    assert!(setup.world.flash()[..0xF400] == backup);
 }
 
 #[test]
@@ -377,6 +429,8 @@ fn does_not_write_to_a_keyboard_connected_after_the_click() {
 fn backs_up_a_keyboard() {
     let k668 = k668_with_settings(&k668_image("2026-12-19"));
     let k668_flash = k668.sh68f90a().backup_form();
+    let k580 = k580_with_settings();
+    let k580_flash = k580.flash()[..0xF400].to_vec();
     for (world, model, prefix, expected) in [
         (
             k580_with_stock_firmware(),
@@ -384,6 +438,7 @@ fn backs_up_a_keyboard() {
             "keyboard_stock_",
             ch555_stock(),
         ),
+        (k580, Some(keyboard("k580")), "k580_backup_", k580_flash),
         (k668, Some(keyboard("k668")), "k668_backup_", k668_flash),
     ] {
         let mut setup = Setup::new(world);
@@ -455,6 +510,10 @@ fn blocks_closing_while_the_flash_is_in_use() {
     assert_eq!(state.run().unwrap().closing(), Closing::Allowed);
 }
 
+thread_local! {
+    static WORLD: RefCell<Option<World>> = const { RefCell::new(None) };
+}
+
 /// Window paired with a simulated keyboard.
 struct TestWindow {
     harness: Harness<'static, Window>,
@@ -470,7 +529,13 @@ impl TestWindow {
             .build_eframe(|cc| {
                 let ctx = cc.egui_ctx.clone();
                 let worker = Worker::new(
-                    move |_| Box::new(new_world()),
+                    move |_| {
+                        // All hosts opened on the worker thread share the same simulated keyboards.
+                        let world = WORLD.with(|world| {
+                            world.borrow_mut().get_or_insert_with(&new_world).clone()
+                        });
+                        Box::new(world)
+                    },
                     move || ctx.request_repaint(),
                 );
                 Window::new(State::new(worker, saved_files))
@@ -557,8 +622,8 @@ fn installs_from_a_release_zip() {
     assert!(window.shows("running QMK"));
     assert!(window.shows("3. Write and verify QMK"));
     assert!(window.shows("k580_stock_"));
-    assert!(!window.is_enabled("Back up"));
-    assert!(window.shows("can only be backed up while running stock firmware"));
+    window.wait_until(|state| state.back_up_blocker().is_none());
+    assert!(window.is_enabled("Back up"));
 }
 
 #[test]
@@ -648,11 +713,62 @@ fn keeps_settings_by_default() {
 }
 
 #[test]
-fn k580_settings_need_the_macro_keymap() {
-    let mut window = TestWindow::new(k580_with_qmk);
+fn explains_why_settings_cannot_be_kept() {
+    let mut window = TestWindow::new(|| {
+        let world = k580_with_settings();
+        world.ch555().raw_read = RawRead::RefusedWithEcho;
+        world
+    });
     window.open("image.bin", &k580_image());
     window.wait_until(|state| state.flash_blocker().is_none());
     assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+    assert!(window.shows("too old for the app to read its settings"));
+    assert!(!window.is_enabled("Back up"));
+    window
+        .harness
+        .get_by_role_and_label(Role::ComboBox, "Settings")
+        .click();
+    window.harness.run_steps(3);
+    let keep = window.harness.get_by_label("Keep current settings");
+    assert!(keep.accesskit_node().is_disabled());
+
+    let mut window = TestWindow::new(|| {
+        let world = k580_with_settings();
+        world.press_fn_esc();
+        world
+    });
+    window.open("image.bin", &k580_image());
+    window.select("Keyboard", "Redragon K580RGB Vata");
+    window.wait_until(|state| state.flash_blocker().is_none());
+    assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+    assert!(window.shows("can only be read while the keyboard is running QMK"));
+}
+
+#[test]
+fn flashes_a_backup_with_its_own_settings() {
+    let mut window = TestWindow::new(k580_with_settings);
+    window.wait_until(|state| state.back_up_blocker().is_none());
+    window.click("Back up");
+    window.wait_for_result();
+    let backup = window.harness.state().state.details.join("\n");
+    let name = backup
+        .split_whitespace()
+        .find(|word| word.contains("k580_backup_"))
+        .unwrap();
+    let path = window
+        .folder
+        .path()
+        .join(Path::new(name).file_name().unwrap());
+    window.open("backup.bin", &fs::read(path).unwrap());
+    window.wait_until(|state| state.flash_blocker().is_none());
+    assert_eq!(window.harness.state().state.settings(), Settings::Backup);
+    assert!(window.shows("Backup folder"));
+    window
+        .harness
+        .get_by_role_and_label(Role::ComboBox, "Settings")
+        .click();
+    window.harness.run_steps(3);
+    assert!(window.shows("Settings in this backup"));
 }
 
 #[test]
@@ -665,7 +781,7 @@ fn rejects_an_unusable_settings_file() {
     fs::write(&path, b"data").unwrap();
     window.harness.state_mut().choose(Choice::Settings(path));
     window.wait_until(|state| state.settings_error().is_some());
-    assert!(window.shows("This is not a settings file"));
+    assert!(window.shows("This is not a backup of a keyboard running QMK"));
     assert!(!window.is_enabled("Update QMK"));
 
     window.wait_until(State::can_keep_settings);

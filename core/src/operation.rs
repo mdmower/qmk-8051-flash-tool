@@ -11,6 +11,7 @@ use crate::firmware::{Firmware, Image};
 use crate::host::{Host, POLL_INTERVAL};
 use crate::keyboard::Mcu;
 use crate::protocol::{Event, evision, sinowealth, stock, wch};
+use crate::settings::{self, DataFlash};
 
 const ATTEMPTS: usize = 3;
 /// How long to wait for the keyboard before retrying.
@@ -22,7 +23,17 @@ pub struct Backup {
     pub restarted: bool,
 }
 
-/// Reads the full 64 KB flash. CH555 keyboards only support this while running stock firmware.
+/// Checks whether the connected keyboard can be backed up, returning the reason if not.
+pub fn check_backup(host: &mut dyn Host, keyboard: &Connected) -> Result<(), Cause> {
+    match (keyboard.mcu, keyboard.running) {
+        (_, running) if running.is_bootloader() => Err(Cause::InBootloader),
+        (Mcu::Ch555, Running::Qmk) => settings::ch555::check_readable(host, &keyboard.device),
+        _ => Ok(()),
+    }
+}
+
+/// Reads the keyboard's flash into a backup. Most backups cover the full 64 KB, but on CH555
+/// keyboards running QMK they contain only the firmware region and data flash.
 pub fn back_up(host: &mut dyn Host, report: &mut dyn FnMut(Event)) -> Result<Backup, Error> {
     let unchanged = |cause: Cause| cause.with(KeyboardState::Unchanged);
     let keyboard = connected::find(host).map_err(unchanged)?;
@@ -30,7 +41,10 @@ pub fn back_up(host: &mut dyn Host, report: &mut dyn FnMut(Event)) -> Result<Bac
         return Err(unchanged(Cause::InBootloader));
     }
     match keyboard.mcu {
-        Mcu::Ch555 if keyboard.running != Running::Stock => Err(unchanged(Cause::CannotReadFlash)),
+        Mcu::Ch555 if keyboard.running == Running::Qmk => Ok(Backup {
+            flash: settings::ch555::back_up(host, report)?,
+            restarted: true,
+        }),
         Mcu::Ch555 => Ok(Backup {
             flash: stock::back_up(host, report)?,
             restarted: true,
@@ -67,18 +81,19 @@ pub fn needs_bootloader_key(keyboard: &Connected) -> bool {
     keyboard.mcu == Mcu::Ch555 && keyboard.running == Running::Qmk
 }
 
-/// Writes firmware to the connected keyboard (initial install, update, or restore). If
-/// flashing fails after the flash has been erased, retries automatically, since the user
-/// may have no other keyboard to try again.
+/// Flashes firmware to the connected keyboard (for an initial install, update, or restore), writing
+/// `data_flash` as well on CH555 keyboards. Retries automatically if a failure occurs after flash
+/// has been erased, since the user may not have another keyboard to trigger a retry.
 pub fn flash(
     host: &mut dyn Host,
     firmware: &Firmware,
+    data_flash: &DataFlash,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let mut attempts_left = ATTEMPTS;
     let mut keyboard = KeyboardState::Unchanged;
     loop {
-        let mut error = match flash_once(host, firmware, report) {
+        let mut error = match flash_once(host, firmware, data_flash, report) {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
@@ -132,6 +147,7 @@ fn wait_until_ready(host: &mut dyn Host, firmware: &Firmware) -> bool {
 fn flash_once(
     host: &mut dyn Host,
     firmware: &Firmware,
+    data_flash: &DataFlash,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let unchanged = |cause: Cause| cause.with(KeyboardState::Unchanged);
@@ -140,9 +156,9 @@ fn flash_once(
     let id = firmware.usb_id();
     match firmware.image() {
         Image::Ch555(image) if keyboard.running == Running::WchBootloader => {
-            wch::flash(host, image, id, report)
+            wch::flash(host, image, data_flash, id, report)
         }
-        Image::Ch555(image) => evision::install(host, image, id, report),
+        Image::Ch555(image) => evision::install(host, image, data_flash, id, report),
         Image::Sh68f90a(image) => sinowealth::flash(host, image, id, report),
     }
 }

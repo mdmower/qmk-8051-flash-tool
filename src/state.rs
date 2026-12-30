@@ -13,10 +13,15 @@ use flash_core::{
 };
 
 use crate::job::{self, Action, Job, Settings, Stage, Stop};
-use crate::worker::{Command, Message, Worker};
+use crate::worker::{Command, Message, Readable, Worker};
 
 /// Default keymap selected when opening a release zip.
 const DEFAULT_KEYMAP: &str = "via";
+
+const KEEP_IN_BOOTLOADER: &str = "Settings can only be read while the keyboard is running QMK. To \
+    keep them, unplug the keyboard and plug it back in.";
+const KEEP_OLD_FIRMWARE: &str = "The firmware on this keyboard is too old for the app to read its \
+    settings. Flashing will reset them, including any VIA layout and macros.";
 
 pub struct State {
     worker: Worker,
@@ -38,6 +43,10 @@ pub struct State {
     /// Whether any required udev rules are missing.
     rules_missing: bool,
     driver: DriverCheck,
+    /// Result of checking whether the connected QMK keyboard can be read, or `None` if not yet
+    /// checked.
+    readable: Option<Readable>,
+    is_checking: bool,
 }
 
 /// Status of the Windows driver check for the WCH bootloader.
@@ -67,10 +76,8 @@ struct SettingsChoice {
     selected: Option<Settings>,
     /// Why the selected settings file can't be used.
     error: Option<String>,
-    /// Whether the connected keyboard supports preserving its settings, or `None` until the worker
-    /// checks.
-    can_keep: Option<bool>,
-    is_checking: bool,
+    /// Whether the selected backup's settings can be replaced.
+    is_replaceable: bool,
 }
 
 impl State {
@@ -89,6 +96,8 @@ impl State {
             error: None,
             rules_missing: false,
             driver: DriverCheck::Done(None),
+            readable: None,
+            is_checking: false,
         }
     }
 
@@ -97,8 +106,10 @@ impl State {
         self.rules_missing
     }
 
-    /// Updates whether udev rules are missing. Once they are installed, rechecks whether the
-    /// keyboard can keep its settings, since the earlier check could not open the device.
+    /// Updates whether udev rules are missing, clearing any cached readability result when that
+    /// state changes. While rules are missing, no check runs and "Keep current settings" is not
+    /// offered; once they are installed, the check runs again because an earlier check could not
+    /// open the device.
     pub fn set_rules_missing(&mut self, missing: bool) {
         if missing == self.rules_missing {
             return;
@@ -108,10 +119,10 @@ impl State {
             self.details.push(Cause::MissingUdevRules.to_string());
         } else {
             self.details.push("udev rules installed".to_owned());
-            self.settings.can_keep = None;
-            self.settings.is_checking = false;
-            self.check_settings_support();
         }
+        self.readable = None;
+        self.is_checking = false;
+        self.check_readable();
     }
 
     pub fn driver_check(&self) -> DriverCheck {
@@ -154,10 +165,10 @@ impl State {
     pub fn handle(&mut self, message: Message) {
         match message {
             Message::Keyboards(keyboards) => self.keyboards_changed(keyboards),
-            Message::KeepsSettings(keyboard, can_keep) => {
+            Message::Readable(keyboard, readable) => {
                 if self.keyboard() == Some(&keyboard) {
-                    self.settings.can_keep = Some(can_keep);
-                    self.settings.is_checking = false;
+                    self.readable = Some(readable);
+                    self.is_checking = false;
                 }
             }
             Message::Finished(result) => self.finished(result),
@@ -193,8 +204,8 @@ impl State {
             }
         }
         self.keyboards = keyboards;
-        self.settings.can_keep = None;
-        self.settings.is_checking = false;
+        self.readable = None;
+        self.is_checking = false;
         let Some(keyboard) = self.keyboard() else {
             return;
         };
@@ -209,7 +220,7 @@ impl State {
                 .filter(|model| is_same && candidates.contains(model)),
         };
         self.port = port;
-        self.check_settings_support();
+        self.check_readable();
     }
 
     pub fn model(&self) -> Option<&'static Keyboard> {
@@ -218,7 +229,6 @@ impl State {
 
     pub fn select_model(&mut self, model: &'static Keyboard) {
         self.model = Some(model);
-        self.check_settings_support();
     }
 
     pub fn file(&self) -> Option<&OpenFile> {
@@ -259,8 +269,10 @@ impl State {
         if !self.is_running() {
             self.run = None;
         }
+        self.settings.is_replaceable = self.firmware().is_some_and(|firmware| {
+            firmware.kind() == Kind::Backup && settings::reset(firmware).is_ok()
+        });
         self.check_settings_file();
-        self.check_settings_support();
     }
 
     pub fn firmware(&self) -> Option<&Firmware> {
@@ -285,26 +297,59 @@ impl State {
         Some(Action::new(self.firmware()?, self.keyboard()?.running))
     }
 
-    /// Returns whether the user can choose initial settings for the new firmware. Backups include
-    /// their own settings.
+    /// Reports whether the UI should offer a settings choice for the selected firmware. Only QMK
+    /// firmware has settings, and backups only offer a choice if their settings can be replaced.
     pub fn offers_settings(&self) -> bool {
-        self.model().is_some_and(|model| model.keeps_settings)
-            && self
-                .firmware()
-                .is_some_and(|firmware| firmware.is_qmk() && firmware.kind() == Kind::Firmware)
+        self.model().is_some()
+            && self.firmware().is_some_and(|firmware| {
+                firmware.is_qmk()
+                    && (firmware.kind() == Kind::Firmware || self.settings.is_replaceable)
+            })
             && self.firmware_matches()
     }
 
+    fn is_backup(&self) -> bool {
+        self.firmware()
+            .is_some_and(|firmware| firmware.kind() == Kind::Backup)
+    }
+
     pub fn can_keep_settings(&self) -> bool {
-        self.settings.can_keep == Some(true)
+        self.keyboard()
+            .is_some_and(|keyboard| keyboard.running == Running::Qmk)
+            && self.readable == Some(Readable::Yes)
+    }
+
+    /// Returns the reason "Keep current settings" is disabled, or `None` if it is available or not
+    /// shown.
+    pub fn keep_blocker(&self) -> Option<&str> {
+        if !self.offers_settings() {
+            return None;
+        }
+        match self.keyboard()?.running {
+            Running::Qmk => match self.readable.as_ref()? {
+                Readable::Yes => None,
+                Readable::OldFirmware => Some(KEEP_OLD_FIRMWARE),
+                Readable::No(reason) => Some(reason),
+            },
+            Running::WchBootloader | Running::SinowealthBootloader => Some(KEEP_IN_BOOTLOADER),
+            // The keyboard has never run QMK.
+            Running::Stock | Running::EvisionBootloader => None,
+        }
     }
 
     pub fn settings(&self) -> Settings {
+        let default = if self.is_backup() {
+            Settings::Backup
+        } else if self.offers_settings() && self.can_keep_settings() {
+            Settings::Keep
+        } else {
+            Settings::Reset
+        };
         match &self.settings.selected {
-            _ if !self.offers_settings() => Settings::Reset,
-            Some(Settings::Keep) | None if self.can_keep_settings() => Settings::Keep,
-            Some(Settings::Keep) | None => Settings::Reset,
-            Some(selected) => selected.clone(),
+            _ if !self.offers_settings() => default,
+            Some(Settings::Keep) if self.can_keep_settings() => Settings::Keep,
+            Some(selected @ (Settings::Reset | Settings::File(_))) => selected.clone(),
+            _ => default,
         }
     }
 
@@ -330,15 +375,25 @@ impl State {
         };
     }
 
-    fn check_settings_support(&mut self) {
-        if self.offers_settings()
-            && !self.rules_missing
-            && self.settings.can_keep.is_none()
-            && !self.settings.is_checking
-            && let Some(keyboard) = self.keyboard()
+    /// Starts checking whether the app can read a keyboard running QMK. Only CH555 keyboards need
+    /// this check: the app reads their flash over raw HID from QMK firmware, whereas SH68F90A
+    /// keyboards are read through their bootloader.
+    fn check_readable(&mut self) {
+        let Some(keyboard) = self.keyboard() else {
+            return;
+        };
+        if keyboard.running != Running::Qmk
+            || self.readable.is_some()
+            || self.is_checking
+            || self.rules_missing
         {
-            self.worker.send(Command::CheckSettings(keyboard.clone()));
-            self.settings.is_checking = true;
+            return;
+        }
+        if keyboard.mcu == Mcu::Sh68f90a {
+            self.readable = Some(Readable::Yes);
+        } else {
+            self.worker.send(Command::CheckReadable(keyboard.clone()));
+            self.is_checking = true;
         }
     }
 
@@ -366,10 +421,7 @@ impl State {
         if !self.firmware_matches() {
             return Some(Cause::WrongFirmware.to_string());
         }
-        if self.offers_settings()
-            && keyboard.running == Running::Qmk
-            && self.settings.can_keep.is_none()
-        {
+        if self.offers_settings() && keyboard.running == Running::Qmk && self.readable.is_none() {
             return Some("Checking keyboard settings".to_owned());
         }
         self.settings_error()
@@ -385,9 +437,12 @@ impl State {
             Ok(keyboard) if keyboard.running.is_bootloader() => {
                 Some(Cause::InBootloader.to_string())
             }
-            Ok(keyboard) if keyboard.mcu == Mcu::Ch555 && keyboard.running != Running::Stock => {
-                Some(Cause::CannotReadFlash.to_string())
-            }
+            Ok(keyboard) if keyboard.running == Running::Qmk => match &self.readable {
+                None => Some("Checking the keyboard".to_owned()),
+                Some(Readable::Yes) => None,
+                Some(Readable::OldFirmware) => Some(Cause::OldFirmware.to_string()),
+                Some(Readable::No(reason)) => Some(reason.clone()),
+            },
             Ok(_) => None,
             Err(reason) => Some(reason),
         }
@@ -485,10 +540,10 @@ impl State {
             run.finish(result);
         }
         // The keyboard may now be running different firmware under the same USB ID.
-        self.settings.can_keep = None;
-        self.settings.is_checking = false;
+        self.readable = None;
+        self.is_checking = false;
         self.check_settings_file();
-        self.check_settings_support();
+        self.check_readable();
     }
 
     pub fn save_log(&mut self, path: &Path) {
@@ -603,7 +658,7 @@ impl Run {
                 self.is_flashing = true;
                 self.prompt = None;
             }
-            Message::Keyboards(_) | Message::KeepsSettings(..) | Message::Finished(_) => {}
+            Message::Keyboards(_) | Message::Readable(..) | Message::Finished(_) => {}
         }
         None
     }

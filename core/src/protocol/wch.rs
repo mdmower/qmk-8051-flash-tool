@@ -9,8 +9,9 @@ use super::{Event, FIRMWARE_TIMEOUT, hex};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{BulkDevice, Host, POLL_INTERVAL, UsbDevice, UsbId, find_only, wait_at_port};
 use crate::image::LJMP;
-use crate::image::ch555::{CODE_SIZE, Image, PAGE};
-use crate::settings;
+use crate::image::ch555::{CODE_SIZE, DATA_FLASH_SIZE, Image, PAGE};
+use crate::keyboard::KEYBOARDS;
+use crate::settings::{self, DataFlash};
 
 pub const BOOTLOADER_ID: UsbId = UsbId::new(0x4348, 0x55e0);
 
@@ -49,6 +50,12 @@ const ERASE: u8 = 0xA4;
 const PROGRAM: u8 = 0xA5;
 const VERIFY: u8 = 0xA6;
 const READ_CONFIG: u8 = 0xA7;
+/// Erases all of data flash; the command payload is ignored.
+const DATA_ERASE: u8 = 0xA9;
+/// Writes data flash like PROGRAM, without checking for a prior erase of the firmware region.
+const DATA_WRITE: u8 = 0xAA;
+/// Start address of data flash, immediately following the firmware region.
+const DATA_FLASH: usize = CODE_SIZE;
 
 const CHIP_ID: u8 = 0x55;
 const FAMILY: u8 = 0x11;
@@ -61,42 +68,68 @@ const REPLUG_TIMEOUT: Duration = Duration::from_secs(120);
 
 type Uid = [u8; 8];
 
-/// Writes an image to a keyboard in the WCH bootloader, verifies it, and waits for `firmware_id` to
-/// appear. The first page is written last so an interrupted flash leaves it erased: with an erased
-/// first page, power-up always enters the bootloader, letting the user replug and retry.
+/// Writes an image and `data_flash` to a keyboard in the WCH bootloader, verifies them, and waits
+/// for `firmware_id` to appear. The first page is written last so an interrupted flash leaves it
+/// erased: with an erased first page, power-up always enters the bootloader, letting the user
+/// replug and retry.
 ///
 /// Some chips cannot read flash when the bootloader was entered from firmware. On those chips, the
-/// image is written alongside the checker, which verifies the flash after a reset and writes the
-/// first page itself. If the checker cannot be used or reports an error, flash is erased and the
-/// image is written once the user replugs the keyboard.
+/// image is written alongside the checker, which verifies the firmware region after a reset and
+/// writes the first page itself. The checker does not cover data flash: QMK firmware reads it back
+/// after starting, whereas with stock firmware the tool can only report that data flash was not
+/// checked. If the checker cannot be used or reports an error, flash is erased and the image is
+/// written once the user replugs the keyboard.
 pub fn flash(
     host: &mut dyn Host,
     image: &Image,
+    data_flash: &DataFlash,
     firmware_id: UsbId,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let mut keyboard = KeyboardState::Unchanged;
-    write_image(host, image, firmware_id, report, &mut keyboard)
-        .and_then(|port| {
-            let Some(port) = port else {
-                return Ok(());
-            };
-            report(Event::StartingFirmware);
-            // The bootloader must disconnect before the firmware can appear.
-            host.sleep(Duration::from_millis(500));
-            wait_at_port(host, &port, firmware_id, FIRMWARE_TIMEOUT).map(|_| ())
+    let written = write_image(host, image, data_flash, firmware_id, report, &mut keyboard)
+        .and_then(|written| {
+            if let Some(port) = &written.port {
+                report(Event::StartingFirmware);
+                // The bootloader must disconnect before the firmware can appear.
+                host.sleep(Duration::from_millis(500));
+                wait_at_port(host, port, firmware_id, FIRMWARE_TIMEOUT)?;
+            }
+            Ok(written)
         })
-        .map_err(|cause| cause.with(keyboard))
+        .map_err(|cause| cause.with(keyboard))?;
+    if let Some(expected) = written.unverified_data_flash {
+        // Only QMK supports the flash-read command.
+        let is_qmk = KEYBOARDS
+            .iter()
+            .any(|keyboard| keyboard.qmk_id == firmware_id);
+        if is_qmk {
+            verify_data_flash(host, firmware_id, &expected, report)
+                .map_err(|cause| cause.with(KeyboardState::Started))?;
+        } else {
+            report(Event::Detail(
+                "The stock firmware can't read data flash, so it was not checked".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Returns the port the firmware will appear on, or `None` if the checker has already started it.
+struct Written {
+    /// The port the firmware will appear on, or `None` if the checker has already started it.
+    port: Option<String>,
+    /// Data flash contents written by the bootloader that still need to be verified.
+    unverified_data_flash: Option<Vec<u8>>,
+}
+
 fn write_image(
     host: &mut dyn Host,
     image: &Image,
+    data_flash: &DataFlash,
     firmware_id: UsbId,
     report: &mut dyn FnMut(Event),
     keyboard: &mut KeyboardState,
-) -> Result<Option<String>, Cause> {
+) -> Result<Written, Cause> {
     let device = find_only(host, &[BOOTLOADER_ID])?;
     let mut port = device.port.clone();
     let (mut session, info) = Session::start(host, &device, report)?;
@@ -110,10 +143,14 @@ fn write_image(
                 // Even if the request fails, the bootloader may still have received it.
                 *keyboard = KeyboardState::NeedsFlash;
                 if write_sealed(&mut session, &flash, image.data().len(), report)? {
+                    let unverified_data_flash = session.write_data_flash(data_flash, false)?;
                     let checked =
                         run_checker(host, session, port, info.uid, firmware_id, report, keyboard)?;
                     let Checked::Bootloader(bootloader) = checked else {
-                        return Ok(None);
+                        return Ok(Written {
+                            port: None,
+                            unverified_data_flash,
+                        });
                     };
                     session = bootloader.session;
                     port = bootloader.port;
@@ -154,11 +191,45 @@ fn write_image(
     session.erase()?;
     let (first_page, rest) = image.data().split_at(PAGE);
     session.write(PAGE, rest, report)?;
+    session.write_data_flash(data_flash, true)?;
     *keyboard = KeyboardState::FirstPageIncomplete;
     session.write(0, first_page, &mut |_| {})?;
     *keyboard = KeyboardState::Written;
     session.end()?;
-    Ok(Some(port))
+    Ok(Written {
+        port: Some(port),
+        unverified_data_flash: None,
+    })
+}
+
+/// Reads data flash back from the running firmware and compares it with `expected`. Verification is
+/// not possible if the firmware lacks the read command.
+fn verify_data_flash(
+    host: &mut dyn Host,
+    firmware_id: UsbId,
+    expected: &[u8],
+    report: &mut dyn FnMut(Event),
+) -> Result<(), Cause> {
+    let device = find_only(host, &[firmware_id])?;
+    let Some(data_flash) = settings::ch555::read_data_flash(host, &device)? else {
+        report(Event::Detail(
+            "The new firmware can't read data flash, so the lighting and keyboard settings were \
+             not checked"
+                .to_owned(),
+        ));
+        return Ok(());
+    };
+    match data_flash.iter().zip(expected).position(|(a, b)| a != b) {
+        Some(offset) => Err(Cause::DataFlashMismatch {
+            address: DATA_FLASH + offset,
+        }),
+        None => {
+            report(Event::Detail(
+                "The new firmware read back the lighting and keyboard settings".to_owned(),
+            ));
+            Ok(())
+        }
+    }
 }
 
 /// Builds the firmware region to flash when using the checker: a temporary first page, the image
@@ -599,19 +670,31 @@ impl Session {
         if let Some(reply) = rejected {
             return Err(unexpected(PROGRAM, &reply));
         }
-        for (offset, part) in chunks(data) {
-            let reply = self.send_data(VERIFY, address + offset, part)?;
-            if reply[4] != 0 {
-                return Err(Cause::Mismatch {
-                    address: address + offset,
-                });
-            }
-            report(Event::Verifying {
-                done: offset + part.len(),
-                total,
+        if let Some(offset) = self.verify(address, data, &mut |done| {
+            report(Event::Verifying { done, total });
+        })? {
+            return Err(Cause::Mismatch {
+                address: address + offset,
             });
         }
         Ok(())
+    }
+
+    /// Returns the offset of the first packet that differs from flash, if any.
+    fn verify(
+        &mut self,
+        address: usize,
+        data: &[u8],
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Option<usize>, Cause> {
+        for (offset, part) in chunks(data) {
+            let reply = self.send_data(VERIFY, address + offset, part)?;
+            if reply[4] != 0 {
+                return Ok(Some(offset));
+            }
+            progress(offset + part.len());
+        }
+        Ok(None)
     }
 
     /// Programs `data` without verification, reporting the number of bytes sent. If the bootloader
@@ -622,12 +705,62 @@ impl Session {
         data: &[u8],
         progress: &mut dyn FnMut(usize),
     ) -> Result<Option<Vec<u8>>, Cause> {
+        self.send_all(PROGRAM, address, data, progress)
+    }
+
+    fn send_all(
+        &mut self,
+        command: u8,
+        address: usize,
+        data: &[u8],
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Option<Vec<u8>>, Cause> {
         for (offset, part) in chunks(data) {
-            let reply = self.send_data(PROGRAM, address + offset, part)?;
+            let reply = self.send_data(command, address + offset, part)?;
             if reply[4] != 0 {
                 return Ok(Some(reply));
             }
             progress(offset + part.len());
+        }
+        Ok(None)
+    }
+
+    /// Erases data flash and writes `data_flash`. Verifies the contents immediately if
+    /// `reads_flash` is set; otherwise returns them to be verified after the firmware starts.
+    fn write_data_flash(
+        &mut self,
+        data_flash: &DataFlash,
+        reads_flash: bool,
+    ) -> Result<Option<Vec<u8>>, Cause> {
+        let expected = match data_flash {
+            DataFlash::Keep => return Ok(None),
+            DataFlash::Erase => vec![0; DATA_FLASH_SIZE],
+            DataFlash::Write(data) => data.clone(),
+        };
+        if expected.len() != DATA_FLASH_SIZE {
+            return Err(Cause::UnexpectedReply(format!(
+                "{} bytes of data flash to write",
+                expected.len()
+            )));
+        }
+        // The bootloader returns the status of the last erased page.
+        let reply = self.transfer(DATA_ERASE, &[(DATA_FLASH_SIZE / 1024) as u8], ERASE_TIMEOUT)?;
+        if reply[4] != 0 {
+            return Err(unexpected(DATA_ERASE, &reply));
+        }
+        // Erased flash already reads as 0x00.
+        if expected.iter().any(|&byte| byte != 0)
+            && let Some(reply) = self.send_all(DATA_WRITE, DATA_FLASH, &expected, &mut |_| {})?
+        {
+            return Err(unexpected(DATA_WRITE, &reply));
+        }
+        if !reads_flash {
+            return Ok(Some(expected));
+        }
+        if let Some(offset) = self.verify(DATA_FLASH, &expected, &mut |_| {})? {
+            return Err(Cause::DataFlashMismatch {
+                address: DATA_FLASH + offset,
+            });
         }
         Ok(None)
     }

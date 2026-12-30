@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use flash_core::image::ch555::{CODE_SIZE, FLASH_SIZE, PAGE};
+use flash_core::image::ch555::{BACKUP_SIZE, CODE_SIZE, FLASH_SIZE, PAGE};
 use flash_core::keyboard::CH555_STOCK_ID;
 use flash_core::protocol::{evision, wch};
 use flash_core::{Cause, UsbId};
@@ -54,8 +54,11 @@ pub struct Ch555 {
     /// Runnable QMK images and their USB IDs. The keyboard does not appear on USB if flash contains
     /// any other firmware.
     pub firmware: Vec<(Vec<u8>, UsbId)>,
-    /// Set if QMK responds to the store commands.
-    pub store: Option<Store>,
+    /// How the simulated QMK firmware responds to raw HID flash-read requests.
+    pub raw_read: RawRead,
+    /// Simulates QMK saving settings mid-read: `(address, count)` mutates the byte at `address`
+    /// after each read covering it, up to `count` times.
+    pub saves_during_read: Option<(usize, usize)>,
     /// Number of stock firmware replies that do not reach the computer.
     pub lost_replies: usize,
     /// Flips a bit the next time this address is programmed.
@@ -77,13 +80,15 @@ pub struct Ch555 {
     mode: Mode,
 }
 
-#[derive(Debug)]
-pub struct Store {
-    pub address: u16,
-    pub layout: u16,
-    pub eeprom: Vec<u8>,
-    /// If true, modifies the first byte of the settings after each read.
-    pub changes: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawRead {
+    Supported,
+    /// No response, matching older `default` keymaps.
+    NoReply,
+    /// Refuse the request while echoing the remaining bytes, matching older `via` keymaps.
+    RefusedWithEcho,
+    /// Refuse the request with a zero-filled reply, matching the older K580 `macro` keymap.
+    Refused,
 }
 
 #[derive(Debug)]
@@ -109,7 +114,8 @@ impl Ch555 {
             reads_after_jump,
             uid,
             firmware: Vec::new(),
-            store: None,
+            raw_read: RawRead::Supported,
+            saves_during_read: None,
             lost_replies: 0,
             corrupt_address: None,
             fingerprint: [0x00, 0x11, 0x22, 0x33],
@@ -244,7 +250,7 @@ impl Ch555 {
                 (Mode::Wch(wch), reply)
             }
             Mode::Qmk { id, reply } => {
-                let (pending, reply) = self.store_request(reply, request);
+                let (pending, reply) = self.raw_request(reply, request);
                 (Mode::Qmk { id, reply: pending }, reply)
             }
         };
@@ -309,7 +315,7 @@ impl Ch555 {
         self.flash[MARKER_ADDRESS..APP].fill(0);
     }
 
-    fn store_request(
+    fn raw_request(
         &mut self,
         pending: Option<Vec<u8>>,
         request: &Request,
@@ -318,34 +324,41 @@ impl Ch555 {
             Request::Write(report) => {
                 assert_eq!((report.len(), report[0]), (33, 0));
                 let request = &report[1..];
+                assert_eq!(request[0], 0x82, "unknown command");
+                assert_zeros(&request[4..]);
                 let mut reply = vec![0; 33];
-                reply[1] = request[0];
-                let offset = usize::from(u16::from_le_bytes([request[1], request[2]]));
-                let len = usize::from(request[3]);
-                match (&mut self.store, request[0]) {
-                    (Some(store), 0x80) => {
-                        assert_zeros(&request[1..]);
-                        reply[2] = 1;
-                        reply[3..5].copy_from_slice(&(store.eeprom.len() as u16).to_le_bytes());
-                        reply[5..7].copy_from_slice(&store.address.to_le_bytes());
-                        reply[7..9].copy_from_slice(&store.layout.to_le_bytes());
+                match self.raw_read {
+                    RawRead::NoReply => return (None, Reply::done()),
+                    RawRead::RefusedWithEcho => {
+                        reply[1..].copy_from_slice(request);
+                        reply[1] = 0xFF;
                     }
-                    (Some(store), 0x81) => {
-                        assert!((1..=28).contains(&len), "read of {len} bytes");
-                        assert_zeros(&request[4..]);
-                        reply[2..5].copy_from_slice(&request[1..4]);
-                        reply[5..5 + len].copy_from_slice(&store.eeprom[offset..offset + len]);
-                        if store.changes && offset == 0 {
-                            store.eeprom[0] ^= 1;
-                        }
-                    }
-                    (None, _) => reply[1] = 0xFF,
-                    _ => panic!("unknown command {:02X}", request[0]),
+                    RawRead::Refused => reply[1] = 0xFF,
+                    RawRead::Supported => self.read_flash(request, &mut reply[1..]),
                 }
                 (Some(reply), Reply::done())
             }
             Request::Read => (None, pending.map_or_else(Reply::none, Reply::data)),
             _ => panic!("unexpected {request:02X?}"),
+        }
+    }
+
+    /// Handles a raw HID flash-read request, mirroring `redragon_ch555.c` in `qmk-8051`.
+    fn read_flash(&mut self, request: &[u8], reply: &mut [u8]) {
+        let address = usize::from(u16::from_le_bytes([request[1], request[2]]));
+        let len = usize::from(request[3]);
+        if !(1..=28).contains(&len) || address + len > BACKUP_SIZE {
+            reply[0] = 0xFF;
+            return;
+        }
+        reply[..4].copy_from_slice(&request[..4]);
+        reply[4..4 + len].copy_from_slice(&self.flash[address..address + len]);
+        if let Some((changed, saves)) = &mut self.saves_during_read
+            && (address..address + len).contains(changed)
+            && *saves > 0
+        {
+            self.flash[*changed] ^= 0x01;
+            *saves -= 1;
         }
     }
 }
@@ -611,6 +624,26 @@ impl Ch555 {
                 if wch.page.len() >= PAGE {
                     let rest = wch.page.split_off(PAGE);
                     assert!(page_address + PAGE <= CODE_SIZE);
+                    let page = std::mem::replace(&mut wch.page, rest);
+                    self.program(page_address, &page);
+                }
+                status(0)
+            }
+            0xA9 => {
+                assert!(wch.write_enabled, "the configuration was not read");
+                self.erase(CODE_SIZE, BACKUP_SIZE);
+                wch.page.clear();
+                status(0)
+            }
+            0xAA => {
+                let (address, data) = wch_data(wch.key, payload);
+                let address = address | 0xF000;
+                assert_eq!(address % PAGE, wch.page.len(), "packets are not contiguous");
+                wch.page.extend(data);
+                let page_address = address / PAGE * PAGE;
+                if wch.page.len() >= PAGE {
+                    let rest = wch.page.split_off(PAGE);
+                    assert!(page_address + PAGE <= BACKUP_SIZE);
                     let page = std::mem::replace(&mut wch.page, rest);
                     self.program(page_address, &page);
                 }

@@ -56,7 +56,8 @@ fn pull_the_cable_at_every_request(
                 KeyboardState::Written => expected(&world),
                 KeyboardState::NeedsFlash
                 | KeyboardState::FirstPageIncomplete
-                | KeyboardState::Unconfirmed => {}
+                | KeyboardState::Unconfirmed
+                | KeyboardState::Started => {}
             }
 
             world.replug();

@@ -8,6 +8,7 @@ use flash_core::image::Format;
 use flash_core::image::ch555::CODE_SIZE;
 use flash_core::protocol::{evision, sinowealth, wch};
 use flash_core::recording::{Log, RecordingHost};
+use flash_core::settings::DataFlash;
 use flash_core::{
     Cause, Connected, DriverProblem, Event, Firmware, KEYBOARDS, KeyboardState, UsbDevice,
     operation,
@@ -83,7 +84,12 @@ fn flash_with_failures(world: &World, failures: usize) -> (usize, Result<(), fla
         }
         _ => {}
     };
-    let result = operation::flash(&mut world.clone(), &k580_firmware(), &mut report);
+    let result = operation::flash(
+        &mut world.clone(),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut report,
+    );
     (retries, result)
 }
 
@@ -116,7 +122,12 @@ fn keeps_the_state_of_an_earlier_attempt() {
         }
         _ => {}
     };
-    let result = operation::flash(&mut world.clone(), &k580_firmware(), &mut report);
+    let result = operation::flash(
+        &mut world.clone(),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut report,
+    );
     assert_eq!(result.unwrap_err().keyboard, KeyboardState::NeedsFlash);
     assert_eq!(retries, 2);
 }
@@ -141,7 +152,13 @@ fn does_not_retry_with_another_keyboard() {
         Event::Retrying { .. } => panic!("retried"),
         _ => {}
     };
-    let error = operation::flash(&mut world.clone(), &k580_firmware(), &mut report).unwrap_err();
+    let error = operation::flash(
+        &mut world.clone(),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut report,
+    )
+    .unwrap_err();
     assert!(matches!(error.cause, Cause::OtherKeyboard), "{error}");
     assert!(world.flash_of(1) == before);
 }
@@ -150,7 +167,12 @@ fn does_not_retry_with_another_keyboard() {
 fn does_not_write_firmware_for_another_keyboard() {
     let keyboard = keyboard("k668");
     let world = sh68f90a_running(&sh68f90a_firmware(keyboard.qmk_id, 0x8000), keyboard.qmk_id);
-    let result = operation::flash(&mut world.clone(), &k580_firmware(), &mut |_| {});
+    let result = operation::flash(
+        &mut world.clone(),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut |_| {},
+    );
     let error = result.unwrap_err();
     assert!(matches!(error.cause, Cause::WrongFirmware), "{error}");
     assert_eq!(world.take_requests(), []);
@@ -175,7 +197,7 @@ fn records_every_request() {
     let buffer = Buffer::default();
     let mut host = world.clone();
     let mut host = RecordingHost::new(&mut host, Log::new(buffer.clone()));
-    operation::flash(&mut host, &k580_firmware(), &mut |_| {}).unwrap();
+    operation::flash(&mut host, &k580_firmware(), &DataFlash::Keep, &mut |_| {}).unwrap();
 
     let log = String::from_utf8(buffer.0.borrow().clone()).unwrap();
     // The log also contains the final read, which fails because the keyboard restarted.

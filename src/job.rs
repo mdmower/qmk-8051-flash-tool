@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use flash_core::files::{FileError, NewFile};
 use flash_core::image::{Kind, ch555};
-use flash_core::settings::{self, SettingsError};
+use flash_core::settings::{self, DataFlash, SettingsError};
 use flash_core::{
     BulkDevice, Cause, Connected, Error, Event, Firmware, HidChannel, HidDevice, Host, Keyboard,
     KeyboardState, Mcu, Running, UsbDevice, connected, files, operation,
@@ -47,6 +47,8 @@ pub enum Settings {
     Keep,
     Reset,
     File(PathBuf),
+    /// Use the settings from the backup being restored.
+    Backup,
 }
 
 /// Effect of flashing a firmware file onto a keyboard.
@@ -294,24 +296,41 @@ fn flash(
     }
 
     let mut firmware = job.firmware.clone();
+    let reset = |firmware: &Firmware| {
+        settings::reset(firmware).map_err(|error| settings_failure(&job.settings, &error))
+    };
     let settings_file = match &job.settings {
+        // Only QMK firmware has selectable settings.
+        _ if !firmware.is_qmk() => None,
         Settings::Keep => {
             monitor.start(Stage::SaveSettings);
             Some(save_settings(host, model, folder, cancel, monitor)?)
         }
-        Settings::Reset => None,
+        Settings::Reset => {
+            firmware = reset(&firmware)?;
+            None
+        }
         Settings::File(path) => Some(path.clone()),
+        Settings::Backup => None,
     };
     if let Some(path) = &settings_file {
         let file = files::read(path)?;
         match settings::merge(&firmware, &file) {
             Ok(merged) => firmware = merged,
             // The keyboard still has its default settings.
-            Err(SettingsError::NotSaved) if job.settings == Settings::Keep => {}
+            Err(SettingsError::NotSaved) if job.settings == Settings::Keep => {
+                firmware = reset(&firmware)?;
+            }
             Err(error) => return Err(settings_failure(&job.settings, &error).into()),
         }
         confirm(&settings::notices(&firmware, &file), monitor)?;
     }
+    // Leave data flash untouched when keeping the current settings.
+    let data_flash = if firmware.is_qmk() && job.settings == Settings::Keep {
+        DataFlash::Keep
+    } else {
+        settings::data_flash(&firmware)
+    };
 
     if needs_key {
         monitor.start(Stage::StartWchBootloader);
@@ -326,7 +345,7 @@ fn flash(
         write
     });
     let mut has_written = false;
-    let result = operation::flash(host, &firmware, &mut |event| {
+    let result = operation::flash(host, &firmware, &data_flash, &mut |event| {
         match event {
             Event::Writing { .. } => has_written = true,
             // The stepping stone is written, and the rest goes through the WCH bootloader.
@@ -342,8 +361,14 @@ fn flash(
                 | KeyboardState::FirstPageIncomplete
                 | KeyboardState::Unconfirmed
         );
-        // The keyboard is in the bootloader now, which may change the button label.
-        let action = Action::new(&firmware, Running::WchBootloader);
+        // After a failure, the keyboard is in the bootloader unless the new firmware already
+        // started. That difference can change the retry button's label.
+        let running = if error.keyboard == KeyboardState::Started {
+            Running::Qmk
+        } else {
+            Running::WchBootloader
+        };
+        let action = Action::new(&firmware, running);
         Stop::Failed(Failure {
             message: error.to_string(),
             help: error.help(&format!("click {}.", action.label())),
@@ -364,7 +389,7 @@ fn confirm(warnings: &[&str], monitor: &mut dyn Monitor) -> Result<(), Stop> {
 fn settings_failure(settings: &Settings, error: &SettingsError) -> Failure {
     let mut failure = match settings {
         Settings::File(path) => Failure::new(format!("{}: {error}", path.display())),
-        Settings::Keep | Settings::Reset => Failure::new(error.to_string()),
+        Settings::Keep | Settings::Reset | Settings::Backup => Failure::new(error.to_string()),
     };
     if *error == SettingsError::Incompatible {
         failure.help.push(
