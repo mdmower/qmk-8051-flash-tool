@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use flash_core::image::Kind;
 use flash_core::release::ViaDefinition;
 use flash_core::{
-    Cause, Connected, Event, Firmware, FirmwareFile, Keyboard, Mcu, Release, Running, files,
-    operation, settings,
+    Cause, Connected, DriverProblem, Event, Firmware, FirmwareFile, Keyboard, Mcu, Release,
+    Running, files, operation, settings,
 };
 
 use crate::job::{self, Action, Job, Settings, Stage, Stop};
@@ -37,6 +37,14 @@ pub struct State {
     pub error: Option<Notice>,
     /// Whether any required udev rules are missing.
     rules_missing: bool,
+    driver: DriverCheck,
+}
+
+/// Status of the Windows driver check for the WCH bootloader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverCheck {
+    Running,
+    Done(Option<DriverProblem>),
 }
 
 pub struct Notice {
@@ -80,6 +88,7 @@ impl State {
             details: vec![crate::version()],
             error: None,
             rules_missing: false,
+            driver: DriverCheck::Done(None),
         }
     }
 
@@ -103,6 +112,36 @@ impl State {
             self.settings.is_checking = false;
             self.check_settings_support();
         }
+    }
+
+    pub fn driver_check(&self) -> DriverCheck {
+        self.driver
+    }
+
+    pub fn set_driver_check(&mut self, check: DriverCheck) {
+        if check == self.driver {
+            return;
+        }
+        match check {
+            DriverCheck::Done(Some(problem)) => {
+                self.details.push(Cause::Driver(problem).to_string());
+            }
+            DriverCheck::Done(None) if matches!(self.driver, DriverCheck::Done(Some(_))) => {
+                self.details.push("libusb-win32 driver found".to_owned());
+            }
+            _ => {}
+        }
+        self.driver = check;
+    }
+
+    /// Returns any driver problem that prevents flashing the connected keyboard.
+    pub fn driver_problem(&self) -> Option<DriverProblem> {
+        let DriverCheck::Done(Some(problem)) = self.driver else {
+            return None;
+        };
+        self.keyboard()
+            .is_some_and(|keyboard| problem.blocks(keyboard))
+            .then_some(problem)
     }
 
     /// Processes all messages sent by the worker since the last call.
@@ -312,6 +351,12 @@ impl State {
             Ok(keyboard) => keyboard,
             Err(reason) => return Some(reason),
         };
+        if keyboard.mcu == Mcu::Ch555 && self.driver == DriverCheck::Running {
+            return Some("Checking for the libusb-win32 driver".to_owned());
+        }
+        if let Some(problem) = self.driver_problem() {
+            return Some(Cause::Driver(problem).to_string());
+        }
         if self.firmware().is_none() {
             return Some("Open a firmware file".to_owned());
         }

@@ -6,8 +6,12 @@ use std::rc::Rc;
 
 use flash_core::image::Format;
 use flash_core::image::ch555::CODE_SIZE;
+use flash_core::protocol::{evision, sinowealth, wch};
 use flash_core::recording::{Log, RecordingHost};
-use flash_core::{Cause, Event, Firmware, KEYBOARDS, KeyboardState, operation};
+use flash_core::{
+    Cause, Connected, DriverProblem, Event, Firmware, KEYBOARDS, KeyboardState, UsbDevice,
+    operation,
+};
 
 use crate::images::{
     ch555_chip, ch555_qmk, ch555_running, ch555_stock, keyboard, sh68f90a_firmware,
@@ -44,6 +48,30 @@ fn identifies_firmware_for_every_keyboard() {
 }
 
 /// Cuts power during each of the first `failures` attempts and returns the number of retries.
+#[test]
+fn driver_problems_block_only_keyboards_that_need_the_wch_bootloader() {
+    let k580 = keyboard("k580");
+    let k668 = keyboard("k668");
+    for (id, not_installed, emulated) in [
+        (k580.stock_id, true, true),
+        (evision::BOOTLOADER_ID, true, true),
+        (k580.qmk_id, true, true),
+        (wch::BOOTLOADER_ID, false, true),
+        (k668.stock_id, false, false),
+        (k668.qmk_id, false, false),
+        (sinowealth::BOOTLOADER_ID, false, false),
+    ] {
+        let device = UsbDevice {
+            id,
+            port: "1-1".to_owned(),
+        };
+        let keyboard = Connected::identify(device).unwrap();
+        let blocks = |problem: DriverProblem| problem.blocks(&keyboard);
+        assert_eq!(blocks(DriverProblem::NotInstalled), not_installed, "{id}");
+        assert_eq!(blocks(DriverProblem::Emulated), emulated, "{id}");
+    }
+}
+
 fn flash_with_failures(world: &World, failures: usize) -> (usize, Result<(), flash_core::Error>) {
     let mut retries = 0;
     let mut report = |event| match event {

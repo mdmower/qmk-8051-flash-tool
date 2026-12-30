@@ -4,6 +4,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,12 +15,12 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use flash_core::image::Format;
 use flash_core::protocol::wch;
-use flash_core::{Connected, Event, Firmware, UsbDevice, UsbId, connected};
+use flash_core::{Connected, DriverProblem, Event, Firmware, UsbDevice, UsbId, connected};
 use tempfile::TempDir;
 
 use crate::job::{self, BackUp, Cancel, Flash, Job, Monitor, Settings, Stage, Stop};
-use crate::state::{Closing, Notice, State};
-use crate::window::{Choice, Window};
+use crate::state::{Closing, DriverCheck, Notice, State};
+use crate::window::{Choice, DriverChecker, Window};
 use crate::worker::{Message, Worker};
 use images::{
     SettingsRecord, ch555_chip, ch555_qmk, ch555_running, ch555_stock, filler, k580_release,
@@ -694,6 +696,79 @@ fn waits_for_the_udev_rules() {
     assert!(window.is_enabled("Back up"));
     assert!(window.is_enabled("Install QMK"));
     assert!(!window.shows("Install udev rules..."));
+}
+
+/// Returns a driver checker that reports the driver as installed once `installed` is set.
+fn fake_driver_check(installed: &Arc<AtomicBool>) -> DriverChecker {
+    let installed = installed.clone();
+    Arc::new(move || (!installed.load(Ordering::SeqCst)).then_some(DriverProblem::NotInstalled))
+}
+
+fn is_missing_driver(state: &State) -> bool {
+    state.driver_check() == DriverCheck::Done(Some(DriverProblem::NotInstalled))
+}
+
+#[test]
+fn rechecks_the_wch_driver_after_showing_the_steps() {
+    let installed = Arc::new(AtomicBool::new(false));
+    let mut window = TestWindow::new(k580_with_stock_firmware);
+    window
+        .harness
+        .state_mut()
+        .check_driver(fake_driver_check(&installed));
+    window.wait_until(is_missing_driver);
+    window.open("image.bin", &k580_image());
+    window.select("Keyboard", "Redragon K580RGB Vata");
+    assert!(window.shows("The libusb-win32 driver for the WCH bootloader is not installed"));
+    assert!(!window.is_enabled("Install QMK"));
+    assert!(window.is_enabled("Back up"));
+
+    window.click("Driver steps...");
+    assert!(window.shows("Create New Device"));
+    installed.store(true, Ordering::SeqCst);
+    window.click("OK");
+    window.wait_until(|state| state.driver_problem().is_none());
+    assert!(window.is_enabled("Install QMK"));
+    assert!(!window.shows("Driver steps..."));
+}
+
+#[test]
+fn rechecks_the_wch_driver_when_the_window_regains_focus() {
+    let installed = Arc::new(AtomicBool::new(false));
+    let mut window = TestWindow::new(k580_with_qmk);
+    window
+        .harness
+        .state_mut()
+        .check_driver(fake_driver_check(&installed));
+    window.wait_until(is_missing_driver);
+    window.harness.input_mut().focused = false;
+    window.harness.run_steps(3);
+    installed.store(true, Ordering::SeqCst);
+    window.harness.run_steps(3);
+    assert!(is_missing_driver(&window.harness.state().state));
+
+    window.harness.input_mut().focused = true;
+    window.wait_until(|state| state.driver_problem().is_none());
+}
+
+#[test]
+fn asks_for_the_arm64_version_only_for_ch555_keyboards() {
+    let emulated = DriverCheck::Done(Some(DriverProblem::Emulated));
+    let mut window = TestWindow::new(k580_with_qmk);
+    window.harness.state_mut().state.set_driver_check(emulated);
+    window.harness.run_steps(3);
+    assert!(window.shows("can't flash this keyboard on an ARM64 PC"));
+    window.click("ARM64 version...");
+    assert!(window.shows("This PC runs Windows on ARM"));
+    window.click("OK");
+
+    let image = k668_image("2026-12-19");
+    let for_world = image.clone();
+    let mut window = TestWindow::new(move || k668_with_settings(&for_world));
+    window.harness.state_mut().state.set_driver_check(emulated);
+    window.open("image.bin", &image);
+    window.wait_until(|state| state.flash_blocker().is_none());
+    assert!(!window.shows("ARM64 version..."));
 }
 
 #[test]

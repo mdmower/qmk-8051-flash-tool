@@ -3,7 +3,9 @@
 use std::fmt;
 use std::io;
 
+use crate::connected::{Connected, Running};
 use crate::host::{UsbDevice, UsbId};
+use crate::keyboard::Mcu;
 
 const UDEV_HELP: &str = "Install the udev rules so you can access the keyboard: \
     https://github.com/mdmower/qmk-8051#prerequisites";
@@ -12,6 +14,8 @@ const DRIVER_HELP: &str = "Install the libusb-win32 driver with Zadig: \
 const RUNTIME_HELP: &str = "libusb0.dll needs the Microsoft Visual C++ Redistributable. \
     Install the version for your PC (x64 or ARM64): \
     https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist";
+const ARM64_HELP: &str =
+    "Download the ARM64 version: https://github.com/mdmower/qmk-8051-flash-tool/releases";
 
 #[derive(Debug)]
 pub enum Cause {
@@ -19,6 +23,7 @@ pub enum Cause {
     /// Linux only: some of the app's udev rules are missing, either because they were never
     /// installed or because the installed rules are outdated.
     MissingUdevRules,
+    Driver(DriverProblem),
     NotFound(Vec<UsbId>),
     SeveralFound(Vec<UsbDevice>),
     DidNotAppear(UsbId),
@@ -56,6 +61,8 @@ impl Cause {
             Self::InBootloader => Some("Unplug the keyboard, plug it back in, and try again."),
             Self::BootloaderReturned => Some("Release all keys on the keyboard."),
             Self::MissingUdevRules => Some(UDEV_HELP),
+            Self::Driver(DriverProblem::NotInstalled) => Some(DRIVER_HELP),
+            Self::Driver(DriverProblem::Emulated) => Some(ARM64_HELP),
             Self::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(UDEV_HELP),
             Self::Usb(error)
                 if error
@@ -83,6 +90,14 @@ impl fmt::Display for Cause {
         match self {
             Self::NoKeyboard => write!(f, "No supported keyboard found"),
             Self::MissingUdevRules => write!(f, "The udev rules are missing or out of date"),
+            Self::Driver(DriverProblem::NotInstalled) => write!(
+                f,
+                "The libusb-win32 driver for the WCH bootloader is not installed"
+            ),
+            Self::Driver(DriverProblem::Emulated) => write!(
+                f,
+                "The x64 version of QMK-8051 Flash Tool can't flash this keyboard on an ARM64 PC"
+            ),
             Self::NotFound(ids) => {
                 let ids: Vec<_> = ids.iter().map(UsbId::to_string).collect();
                 write!(f, "No keyboard found ({})", ids.join(", "))
@@ -123,6 +138,31 @@ impl fmt::Display for Cause {
             }
             Self::Usb(error) => write!(f, "USB error: {error}"),
         }
+    }
+}
+
+/// Windows only: why the app cannot open the WCH bootloader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverProblem {
+    /// No libusb-win32 driver package found for the WCH bootloader's USB ID.
+    NotInstalled,
+    /// Running an x64 build on ARM64 Windows, where libusb-win32 installs only an ARM64 libusb0.dll
+    /// that an x64 process cannot load.
+    Emulated,
+}
+
+impl DriverProblem {
+    /// Returns whether this problem prevents flashing `keyboard`.
+    ///
+    /// Only CH555 keyboards use the WCH bootloader. `NotInstalled` does not block a keyboard that
+    /// is already in the WCH bootloader: opening the device depends on whatever driver Windows
+    /// bound to it, and `Host::open_bulk` reports a missing or wrong driver.
+    pub fn blocks(self, keyboard: &Connected) -> bool {
+        keyboard.mcu == Mcu::Ch555
+            && match self {
+                Self::NotInstalled => keyboard.running != Running::WchBootloader,
+                Self::Emulated => true,
+            }
     }
 }
 

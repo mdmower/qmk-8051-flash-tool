@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use flash_core::Host;
 use flash_core::recording::{Log, RecordingHost};
+use flash_core::{DriverProblem, Host};
 use flash_device::UsbHost;
 
 use commands::FlashOptions;
@@ -155,6 +155,7 @@ fn run(command: Command) -> Result<(), Failure> {
                 no_backup: args.no_backup,
                 yes: args.yes,
                 folder: Path::new("").to_owned(),
+                driver: driver_problem(),
             };
             with_log(&mut usb, log.clone(), |host| {
                 commands::flash(host, &options, &mut Screen::new(log))
@@ -177,6 +178,15 @@ fn require_udev_rules() -> Result<(), Failure> {
         return Err(failure);
     }
     Ok(())
+}
+
+/// Checks for the WCH bootloader's Windows driver before opening any device (see
+/// `require_udev_rules` for why this runs upfront).
+fn driver_problem() -> Option<DriverProblem> {
+    #[cfg(windows)]
+    return flash_device::driver::check();
+    #[cfg(not(windows))]
+    None
 }
 
 fn with_log<T>(host: &mut dyn Host, log: Option<Log>, run: impl FnOnce(&mut dyn Host) -> T) -> T {

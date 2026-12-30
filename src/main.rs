@@ -17,7 +17,7 @@ use eframe::egui;
 use flash_device::UsbHost;
 
 use state::State;
-use window::Window;
+use window::{DriverChecker, Window};
 use worker::Worker;
 
 const APP_NAME: &str = "QMK-8051 Flash Tool";
@@ -52,7 +52,11 @@ fn main() -> eframe::Result {
             );
             let mut state = State::new(worker, saved_files_folder());
             state.set_rules_missing(rules_missing());
-            Ok(Box::new(Window::new(state)))
+            let mut window = Window::new(state);
+            if let Some(checker) = driver_checker() {
+                window.check_driver(checker);
+            }
+            Ok(Box::new(window))
         }),
     )
 }
@@ -73,6 +77,13 @@ fn rules_missing() -> bool {
     return !flash_device::udev::missing().is_empty();
     #[cfg(not(target_os = "linux"))]
     false
+}
+
+fn driver_checker() -> Option<DriverChecker> {
+    #[cfg(windows)]
+    return Some(std::sync::Arc::new(flash_device::driver::check));
+    #[cfg(not(windows))]
+    None
 }
 
 fn saved_files_folder() -> PathBuf {

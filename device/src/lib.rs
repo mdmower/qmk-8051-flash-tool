@@ -7,6 +7,8 @@ mod bulk;
 #[cfg(target_os = "linux")]
 mod descriptor;
 #[cfg(windows)]
+pub mod driver;
+#[cfg(windows)]
 mod libusb0;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]

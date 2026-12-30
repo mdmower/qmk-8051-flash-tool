@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser};
-use flash_core::{Event, UsbId};
+use flash_core::{DriverProblem, Event, UsbId};
 use tempfile::TempDir;
 
 use crate::Cli;
@@ -113,6 +113,7 @@ impl Setup {
             no_backup: false,
             yes: false,
             folder: self.folder.path().to_owned(),
+            driver: None,
         }
     }
 
@@ -254,6 +255,21 @@ fn updates_from_qmk_after_fn_esc() {
     setup.flash(&options).unwrap();
     assert!(setup.world.flash().starts_with(&k580_image()));
     assert!(setup.saved("k580_").is_empty());
+}
+
+#[test]
+fn stops_before_the_backup_if_the_wch_driver_is_missing() {
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    let options = FlashOptions {
+        driver: Some(DriverProblem::NotInstalled),
+        ..setup.options(&k580_image())
+    };
+    let failure = setup.flash(&options).unwrap_err();
+    assert!(failure.message.contains("libusb-win32"));
+    assert!(failure.help[0].contains("Zadig"));
+    assert!(setup.ui.questions.is_empty());
+    assert!(setup.saved("k580_stock_").is_empty());
+    assert_eq!(setup.world.flash(), ch555_stock());
 }
 
 #[test]

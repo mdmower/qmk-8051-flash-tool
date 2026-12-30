@@ -7,7 +7,8 @@ use flash_core::files::NewFile;
 use flash_core::image::ch555;
 use flash_core::keyboard::any_of;
 use flash_core::{
-    Connected, Firmware, FirmwareFile, Host, Mcu, Running, connected, operation, settings,
+    Cause, Connected, DriverProblem, Firmware, FirmwareFile, Host, Mcu, Running, connected,
+    operation, settings,
 };
 
 use crate::failure::Failure;
@@ -86,12 +87,17 @@ pub struct FlashOptions {
     pub yes: bool,
     /// Where to save backups and settings.
     pub folder: PathBuf,
+    /// Driver problem from `flash_device::driver::check` on Windows, if any.
+    pub driver: Option<DriverProblem>,
 }
 
 pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Result<(), Failure> {
     let mut firmware = files::read_firmware(&options.file, options.keymap.as_deref())?;
     let keyboard = connected::find(host)?;
     operation::check_match(&firmware, &keyboard)?;
+    if let Some(problem) = options.driver.filter(|problem| problem.blocks(&keyboard)) {
+        return Err(Cause::Driver(problem).into());
+    }
     let model = model(&firmware, &keyboard);
 
     let mut settings_file = options.settings.clone();

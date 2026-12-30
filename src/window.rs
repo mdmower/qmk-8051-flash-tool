@@ -3,6 +3,7 @@
 //! Draws the window.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -12,13 +13,11 @@ use eframe::egui::{
     self, Align, Button, CentralPanel, ComboBox, Frame, Id, Label, Layout, Modal, Panel,
     ProgressBar, RichText, ScrollArea, TextEdit, Ui, Vec2, ViewportCommand, vec2,
 };
-use flash_core::{Cause, Connected, Running};
+use flash_core::{Cause, Connected, DriverProblem, Running};
 use rfd::FileDialog;
 
 use crate::job::{Action, Settings, Stop};
-#[cfg(target_os = "linux")]
-use crate::state::Notice;
-use crate::state::{Closing, Run, State};
+use crate::state::{Closing, DriverCheck, Notice, Run, State};
 #[cfg(target_os = "linux")]
 use flash_device::udev::{self, InstallError};
 
@@ -27,12 +26,25 @@ const DETAILS_HEIGHT: f32 = 200.0;
 const LABEL_WIDTH: f32 = 76.0;
 const BUTTON_WIDTH: f32 = 96.0;
 const FLASH_BUTTON_WIDTH: f32 = 170.0;
+const DRIVER_STEPS: &str = "Driver steps...";
+const ARM64_VERSION: &str = "ARM64 version...";
+const ZADIG_STEPS: &str = "1. Download Zadig and open it.
+2. Open the Device menu and select Create New Device.
+3. Enter a name such as WCH ISP Bootloader, and enter 4348 and 55E0 in the USB ID boxes.
+4. Select libusb-win32 and click Install Driver.";
+
+/// Performs the Windows driver check for the WCH bootloader.
+pub type DriverChecker = Arc<dyn Fn() -> Option<DriverProblem> + Send + Sync>;
 
 pub struct Window {
     pub state: State,
     dialog: Option<Receiver<Option<Choice>>>,
     #[cfg(target_os = "linux")]
     rules_install: Option<Receiver<Result<(), InstallError>>>,
+    driver_checker: Option<DriverChecker>,
+    driver_check: Option<Receiver<Option<DriverProblem>>>,
+    /// Tracks whether the window was focused on the previous frame.
+    was_focused: bool,
     shows_details: bool,
     asks_to_close: bool,
     closes_anyway: bool,
@@ -65,6 +77,14 @@ impl eframe::App for Window {
         }
         #[cfg(target_os = "linux")]
         self.poll_rules_install();
+        self.poll_driver_check();
+        // Recheck the driver when focus returns (e.g., after installing it in Zadig).
+        let is_focused = ctx.input(|input| input.focused);
+        let regained_focus = is_focused && !self.was_focused;
+        self.was_focused = is_focused;
+        if self.state.driver_check() == DriverCheck::Running || regained_focus {
+            self.recheck_driver(ctx);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -104,10 +124,52 @@ impl Window {
             dialog: None,
             #[cfg(target_os = "linux")]
             rules_install: None,
+            driver_checker: None,
+            driver_check: None,
+            was_focused: false,
             shows_details: false,
             asks_to_close: false,
             closes_anyway: false,
         }
+    }
+
+    /// Schedules a background driver check using `checker`, reusing `checker` for later rechecks
+    /// while the driver is missing.
+    pub fn check_driver(&mut self, checker: DriverChecker) {
+        self.driver_checker = Some(checker);
+        self.state.set_driver_check(DriverCheck::Running);
+    }
+
+    /// Starts the driver check on a background thread, since it scans every published INF file.
+    /// Does nothing if a check is already running or the driver has already been found.
+    fn recheck_driver(&mut self, ctx: &egui::Context) {
+        let is_missing = matches!(
+            self.state.driver_check(),
+            DriverCheck::Running | DriverCheck::Done(Some(DriverProblem::NotInstalled))
+        );
+        let Some(checker) = self.driver_checker.clone() else {
+            return;
+        };
+        if !is_missing || self.driver_check.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(checker());
+            ctx.request_repaint();
+        });
+        self.driver_check = Some(receiver);
+    }
+
+    fn poll_driver_check(&mut self) {
+        let problem = match self.driver_check.as_ref().map(Receiver::try_recv) {
+            Some(Ok(problem)) => problem,
+            Some(Err(TryRecvError::Disconnected)) => None,
+            Some(Err(TryRecvError::Empty)) | None => return,
+        };
+        self.driver_check = None;
+        self.state.set_driver_check(DriverCheck::Done(problem));
     }
 
     pub fn choose(&mut self, choice: Choice) {
@@ -408,6 +470,17 @@ impl Window {
                         self.install_rules(ui.ctx());
                     }
                 }
+                if let Some(problem) = self.state.driver_problem() {
+                    let label = match problem {
+                        DriverProblem::NotInstalled => DRIVER_STEPS,
+                        DriverProblem::Emulated => ARM64_VERSION,
+                    };
+                    let steps =
+                        Button::new(label).min_size(vec2(FLASH_BUTTON_WIDTH, button_size(ui).y));
+                    if ui.add_enabled(is_idle, steps).clicked() {
+                        self.state.error = Some(driver_notice(problem));
+                    }
+                }
             });
         });
     }
@@ -513,6 +586,7 @@ impl Window {
             if self.state.rules_missing() {
                 self.state.set_rules_missing(!udev::missing().is_empty());
             }
+            self.recheck_driver(ctx);
         }
     }
 }
@@ -683,11 +757,15 @@ fn question(
     })
 }
 
-/// Shows a modal notice and returns `true` if the user dismissed it. If `command` is `Some`,
-/// displays it in a read-only text box with a copy button.
+/// Displays a modal notice and returns `true` if the user dismissed it.
+///
+/// Paragraphs in `text` may end with a URL, which is rendered as a link. When `command` is `Some`,
+/// it is shown in a read-only text box with a copy button.
 fn notice(ctx: &egui::Context, title: &str, text: &str, command: Option<&str>) -> bool {
     modal_with(ctx, title, |ui| {
-        ui.label(text);
+        for paragraph in text.split("\n\n") {
+            label_with_link(ui, paragraph);
+        }
         if let Some(mut command) = command {
             ui.add(
                 TextEdit::singleline(&mut command)
@@ -739,6 +817,37 @@ fn modal_with<T>(ctx: &egui::Context, title: &str, contents: impl FnOnce(&mut Ui
             contents(ui)
         })
         .inner
+}
+
+/// Builds the notice shown by the "Driver steps..." and "ARM64 version..." buttons.
+fn driver_notice(problem: DriverProblem) -> Notice {
+    match problem {
+        DriverProblem::NotInstalled => Notice {
+            title: "Install the libusb-win32 driver",
+            text: format!(
+                "Flashing this keyboard requires the libusb-win32 driver. Install it with Zadig, \
+                 which asks for administrator rights.\n\n\
+                 {ZADIG_STEPS}\n\n\
+                 Zadig: https://zadig.akeo.ie\n\n\
+                 Full instructions: \
+                 https://github.com/mdmower/qmk-8051/blob/mcs51/docs/wch_isp_bootloader.md\n\n\
+                 The app checks for the driver again when you close this notice or switch back \
+                 to this window."
+            ),
+            command: None,
+        },
+        DriverProblem::Emulated => Notice {
+            title: "Download the ARM64 version",
+            text: "This PC runs Windows on ARM, and this copy of QMK-8051 Flash Tool is the x64 \
+                   version. On this PC, the libusb-win32 driver includes only an ARM64 library, \
+                   and only the ARM64 version of the app can load it. Flashing this keyboard \
+                   requires that library.\n\n\
+                   Download the ARM64 version: \
+                   https://github.com/mdmower/qmk-8051-flash-tool/releases"
+                .to_owned(),
+            command: None,
+        },
+    }
 }
 
 /// Builds the notice shown when `pkexec` fails to install the udev rules, including the `sudo`
