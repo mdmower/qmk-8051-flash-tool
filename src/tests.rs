@@ -627,6 +627,7 @@ fn keeps_settings_by_default() {
     window.click("Back up");
     window.wait_for_result();
     assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+    window.wait_until(State::can_keep_settings);
     window.select("Settings", "Keep current settings");
 
     // The build date differs, so the app asks before resetting the VIA layout.
@@ -635,6 +636,7 @@ fn keeps_settings_by_default() {
     window.click("Cancel");
     window.wait_for_result();
     assert!(window.shows("Canceled"));
+    window.wait_until(State::can_keep_settings);
 
     window.click("Update QMK");
     window.wait_until(|state| state.run().is_some_and(|run| run.question.is_some()));
@@ -665,6 +667,7 @@ fn rejects_an_unusable_settings_file() {
     assert!(window.shows("This is not a settings file"));
     assert!(!window.is_enabled("Update QMK"));
 
+    window.wait_until(State::can_keep_settings);
     window.select("Settings", "Keep current settings");
     assert!(window.is_enabled("Update QMK"));
 }
