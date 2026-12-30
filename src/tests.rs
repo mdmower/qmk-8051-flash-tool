@@ -558,6 +558,7 @@ fn installs_from_a_release_zip() {
     assert!(window.shows("3. Write and verify QMK"));
     assert!(window.shows("k580_stock_"));
     assert!(!window.is_enabled("Back up"));
+    assert!(window.shows("can only be backed up while running stock firmware"));
 }
 
 #[test]

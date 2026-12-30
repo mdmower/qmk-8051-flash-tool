@@ -110,7 +110,10 @@ impl eframe::App for Window {
             });
             ui.separator();
             if let Some(run) = self.state.run() {
-                show_run(ui, run);
+                ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| show_run(ui, run));
             }
         });
         self.questions(ui.ctx());
@@ -253,9 +256,6 @@ impl Window {
                 if back_up.inner.clicked() {
                     self.state.back_up();
                 }
-                if let Some(reason) = blocker {
-                    back_up.inner.on_disabled_hover_text(reason);
-                }
                 ui.add_enabled_ui(!is_known, |ui| {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ComboBox::from_id_salt("keyboard")
@@ -281,6 +281,14 @@ impl Window {
             };
             let status = format!("Connected, {status} ({})", keyboard.device.id);
             ui.label(RichText::new(status).weak());
+            // Skip this label when it matches `flash_blocker()` (such as missing udev rules), since
+            // the status line above the bottom buttons already shows it. Also hide the label while
+            // a job runs, matching that status line, because flashing puts the keyboard into its
+            // bootloader.
+            let shows_blocker = !self.state.is_running() && blocker != self.state.flash_blocker();
+            if let Some(reason) = blocker.filter(|_| shows_blocker) {
+                ui.label(RichText::new(reason).weak());
+            }
         });
     }
 
