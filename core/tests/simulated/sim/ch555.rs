@@ -81,8 +81,8 @@ pub struct Ch555 {
     /// Remaining times QMK will immediately re-enter the WCH bootloader on startup (reset or
     /// power-up), simulating Esc being held down.
     pub esc_held: usize,
-    /// Count of upcoming WCH bootloader entries whose first READ_CONFIG reply returns stale bytes
-    /// in place of the UID.
+    /// Number of upcoming READ_CONFIG replies that carry stale bytes instead of the UID. Each uses
+    /// different bytes from the last.
     pub stale_uid: usize,
     /// If true, a power cut during the checker occurs during its self-erase (after writing the
     /// first page) rather than while writing the first page.
@@ -741,7 +741,6 @@ impl Ch555 {
                 status(0xF5)
             }
             0xA7 => {
-                let is_first = !wch.write_enabled;
                 wch.write_enabled = true;
                 wch.uid_sum = self.uid.iter().fold(0, |sum, &byte| sum.wrapping_add(byte));
                 assert_eq!(payload, [0x1F, 0]);
@@ -755,9 +754,11 @@ impl Ch555 {
                 let config = &mut self.stale_reply[4];
                 *config = *config & !0x20 | u8::from(wch.from_power_up) << 5;
                 reply.extend(self.stale_reply);
-                if is_first && self.stale_uid > 0 {
+                if self.stale_uid > 0 {
                     self.stale_uid -= 1;
-                    reply.extend(STALE_UID);
+                    let mut stale = STALE_UID;
+                    stale[7] ^= self.stale_uid as u8;
+                    reply.extend(stale);
                 } else {
                     reply.extend(self.uid);
                 }

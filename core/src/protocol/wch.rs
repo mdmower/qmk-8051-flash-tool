@@ -150,7 +150,7 @@ fn write_image(
     target.accept(&device)?;
     let mut port = device.port.clone();
     let (mut session, info) = Session::start(host, &device, report)?;
-    check_uid(&mut session, info.uid, target)?;
+    check_uid(info.uid, target)?;
     target.port = Some(port.clone());
     let mut reads_flash = info.reads_flash;
     if !reads_flash && info.from_power_up {
@@ -195,7 +195,7 @@ fn write_image(
         port = device.port.clone();
         let (new_session, new_info) = Session::start(host, &device, report)?;
         session = new_session;
-        check_uid(&mut session, new_info.uid, target)?;
+        check_uid(new_info.uid, target)?;
         target.port = Some(port.clone());
         if !new_info.reads_flash {
             return Err(cannot_verify());
@@ -388,7 +388,7 @@ fn run_checker(
         port = device.port.clone();
         let (new_session, info) = Session::start(host, &device, report)?;
         session = new_session;
-        check_uid(&mut session, info.uid, target)?;
+        check_uid(info.uid, target)?;
         target.port = Some(port.clone());
         if info.reads_flash {
             return Ok(Checked::Bootloader(Bootloader {
@@ -483,15 +483,14 @@ fn wait_for_checker(host: &mut dyn Host, port: &str, firmware_id: UsbId) -> Opti
 }
 
 /// Records the chip UID from the first WCH bootloader session and fails if a later session reports
-/// a different one. Because the first reply in a session sometimes contains the wrong UID, a
-/// mismatch is double-checked with a second read.
-fn check_uid(session: &mut Session, uid: Uid, target: &mut Target) -> Result<(), Cause> {
+/// a different one.
+fn check_uid(uid: Uid, target: &mut Target) -> Result<(), Cause> {
     match target.uid {
         None => {
             target.uid = Some(uid);
             Ok(())
         }
-        Some(expected) if uid == expected || session.read_config()?.uid == expected => Ok(()),
+        Some(expected) if uid == expected => Ok(()),
         Some(_) => Err(Cause::OtherKeyboard),
     }
 }
@@ -595,13 +594,14 @@ impl Session {
             device: host.open_bulk(device)?,
         };
         let config = session.read_config()?;
+        let uid = session.confirm_uid(config.uid)?;
         let reads_flash = session.identify()?;
-        session.set_key(config.uid)?;
+        session.set_key(uid)?;
         report(Event::Detail(format!(
             "WCH bootloader at {}: version {}, UID {}, started {}, {} the flash",
             device.port,
             hex(&config.version),
-            hex(&config.uid),
+            hex(&uid),
             if config.from_power_up {
                 "at power-up"
             } else {
@@ -617,7 +617,7 @@ impl Session {
             from_power_up: config.from_power_up,
             reads_flash,
             version: config.version,
-            uid: config.uid,
+            uid,
             checker: config.checker,
         };
         Ok((session, info))
@@ -659,6 +659,25 @@ impl Session {
             uid,
             checker: [reply[6], reply[7]],
         })
+    }
+
+    /// Re-reads the configuration until two consecutive replies agree on the UID. The first reply
+    /// after the bootloader starts can contain stale bytes from earlier replies instead of the UID.
+    /// Deriving the key from those bytes corrupts every write, and VERIFY will not catch it because
+    /// it uses the same wrong key.
+    fn confirm_uid(&mut self, first: Uid) -> Result<Uid, Cause> {
+        let mut uid = first;
+        for _ in 0..2 {
+            let next = self.read_config()?.uid;
+            if next == uid {
+                return Ok(uid);
+            }
+            uid = next;
+        }
+        Err(Cause::UnexpectedReply(format!(
+            "the bootloader reported a different UID in each reply, last {}",
+            hex(&uid)
+        )))
     }
 
     /// Returns whether the bootloader recognizes the string. Because it compares against a copy in

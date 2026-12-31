@@ -854,23 +854,36 @@ fn flashes_after_esc_is_held_at_plug_in() {
     assert_runs_qmk(&world);
 }
 
-/// Real hardware has been observed returning stale bytes instead of the UID in the first
-/// READ_CONFIG reply after entering the bootloader. The key derived from those bytes mismatches the
-/// bootloader's key, so flashing must abort before erasing.
+/// On real keyboards, the first READ_CONFIG reply after the bootloader starts can contain bytes
+/// from earlier replies instead of the UID. Flashing should use the UID that the next two replies
+/// agree on.
 #[test]
-fn stops_before_erasing_if_the_first_reply_has_another_uid() {
+fn ignores_a_stale_uid_in_the_first_reply() {
+    for uid in [None, Some([0x9F, 0, 0, 0, 0, 0, 0, 0])] {
+        let world = bootloader_world(true);
+        // The stale bytes sum to 0xBF, so a key derived from them still passes SET_KEY with this
+        // UID.
+        if let Some(uid) = uid {
+            world.ch555().uid = uid;
+        }
+        world.ch555().stale_uid = 1;
+        update(&world).unwrap();
+        assert_runs_qmk(&world);
+    }
+}
+
+#[test]
+fn stops_before_erasing_if_the_replies_do_not_agree_on_the_uid() {
     let world = bootloader_world(true);
-    world.ch555().stale_uid = 1;
+    world.ch555().stale_uid = 2;
     let before = world.flash();
     let error = update(&world).unwrap_err();
     assert!(
-        matches!(error.cause, Cause::UnexpectedReply(ref text) if text.starts_with("command A3")),
+        matches!(error.cause, Cause::UnexpectedReply(ref text) if text.contains("different UID")),
         "{error}"
     );
     assert_eq!(error.keyboard, KeyboardState::Unchanged);
     assert!(world.flash() == before);
-    update(&world).unwrap();
-    assert_runs_qmk(&world);
 }
 
 /// Once the checker writes the first page, it erases itself. Because the firmware image is already

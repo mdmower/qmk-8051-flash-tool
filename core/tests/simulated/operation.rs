@@ -260,10 +260,10 @@ fn keeps_an_incomplete_first_page_until_a_retry_writes() {
     let mut report = |event| {
         if let Event::Retrying { .. } = event {
             retries += 1;
-            // Requests 0-5 are the write/read pairs for READ_CONFIG, IDENTIFY, and SET_KEY; request
-            // 6 is the erase.
+            // Requests 0-7 are the write/read pairs for READ_CONFIG (twice), IDENTIFY, and SET_KEY;
+            // request 8 is the erase.
             world.take_requests();
-            world.fail_at(6, Fault::Stall);
+            world.fail_at(8, Fault::Stall);
         }
     };
     let error = operation::flash(
