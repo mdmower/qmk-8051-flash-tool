@@ -78,6 +78,19 @@ fn does_not_back_up_from_the_bootloader() {
 }
 
 #[test]
+fn restarts_the_firmware_after_a_failed_backup() {
+    let world = stock_world();
+    let before = world.flash();
+    world.fail_at(5, crate::sim::Fault::Stall);
+    let error = sinowealth::back_up(&mut world.clone(), &mut |_| {})
+        .err()
+        .unwrap();
+    assert_eq!(error.keyboard, KeyboardState::Unchanged);
+    assert!(world.flash() == before);
+    assert_eq!(world.usb_id(), Some(stock_id()));
+}
+
+#[test]
 fn flashes_and_restores() {
     let world = stock_world();
     let backup = sinowealth::back_up(&mut world.clone(), &mut |_| {}).unwrap();

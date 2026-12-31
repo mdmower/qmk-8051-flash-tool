@@ -454,6 +454,20 @@ fn backs_up_a_keyboard() {
     }
 }
 
+#[test]
+fn reports_a_backup_error_despite_a_cancel() {
+    let mut setup = Setup::new(k668_with_settings(&k668_image("2026-12-19")));
+    setup.monitor.cancels_at = Some(Stage::BackUp);
+    let job = Job::BackUp(BackUp {
+        keyboard: setup.connected(),
+        model: Some(keyboard("k668")),
+        folder: setup.folder.path().to_owned(),
+    });
+    setup.world.fail_at(5, Fault::Stall);
+    assert!(matches!(setup.run(job), Err(Stop::Failed(_))));
+    assert_eq!(setup.world.usb_id(), Some(id("k668")));
+}
+
 /// Creates a state that only receives the messages passed to `State::handle`.
 fn disconnected_state() -> State {
     let worker = Worker::new(|_| Box::new(World::default()), || {});

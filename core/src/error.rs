@@ -27,6 +27,11 @@ pub enum Cause {
     NotFound(Vec<UsbId>),
     SeveralFound(Vec<UsbDevice>),
     DidNotAppear(UsbId),
+    /// The keyboard restarted with a USB ID that does not match the firmware.
+    OtherId {
+        expected: UsbId,
+        found: UsbId,
+    },
     NotReplugged,
     /// The keyboard kept entering the bootloader instead of starting the firmware after the checker
     /// ran.
@@ -63,6 +68,7 @@ impl Cause {
             Self::NoKeyboard => Some("If the keyboard has a wireless mode switch, set it to OFF."),
             Self::InBootloader => Some("Unplug the keyboard, plug it back in, and try again."),
             Self::BootloaderReturned => Some("Release all keys on the keyboard."),
+            Self::OtherId { .. } => Some("Check the firmware's USB ID."),
             Self::MissingUdevRules => Some(UDEV_HELP),
             Self::Driver(DriverProblem::NotInstalled) => Some(DRIVER_HELP),
             Self::Driver(DriverProblem::Emulated) => Some(ARM64_HELP),
@@ -117,6 +123,9 @@ impl fmt::Display for Cause {
                 )
             }
             Self::DidNotAppear(id) => write!(f, "{id} did not appear"),
+            Self::OtherId { expected, found } => {
+                write!(f, "{expected} did not appear, but {found} did")
+            }
             Self::NotReplugged => write!(f, "The keyboard was not unplugged and plugged back in"),
             Self::BootloaderReturned => write!(
                 f,

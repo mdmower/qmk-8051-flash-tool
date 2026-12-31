@@ -56,13 +56,16 @@ impl NewFile {
         Self::new(&path)
     }
 
+    /// Deletes the file if writing fails so a partial backup cannot be mistaken for a smaller
+    /// firmware image.
     pub fn save(self, data: &[u8]) -> Result<PathBuf, FileError> {
         let Self(path) = self;
-        let result = File::create_new(&path).and_then(|mut file| {
-            file.write_all(data)?;
-            file.sync_all()
-        });
-        result.map_err(at(&path))?;
+        let mut file = File::create_new(&path).map_err(at(&path))?;
+        if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(at(&path)(error));
+        }
         Ok(path)
     }
 }

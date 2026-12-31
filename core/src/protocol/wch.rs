@@ -87,6 +87,12 @@ pub fn flash(
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let mut keyboard = KeyboardState::Unchanged;
+    if let DataFlash::Write(data) = data_flash
+        && data.len() != DATA_FLASH_SIZE
+    {
+        let cause = Cause::UnexpectedReply(format!("{} bytes of data flash to write", data.len()));
+        return Err(cause.with(keyboard));
+    }
     let written = write_image(host, image, data_flash, firmware_id, report, &mut keyboard)
         .and_then(|written| {
             if let Some(port) = &written.port {
@@ -362,7 +368,10 @@ fn run_checker(
             if device.id != firmware_id {
                 // Only a complete image can boot into firmware.
                 *keyboard = KeyboardState::Written;
-                return Err(Cause::DidNotAppear(firmware_id));
+                return Err(Cause::OtherId {
+                    expected: firmware_id,
+                    found: device.id,
+                });
             }
             return Ok(Checked::Started);
         }
@@ -424,7 +433,8 @@ fn checker_error(reason: u8, register: [u8; 4]) -> String {
 
 /// Waits for the bootloader at `port` to disconnect after a reset, then waits for the firmware or
 /// bootloader to appear there. If neither appears in time, falls back to returning any device with
-/// a different ID at `port`, or `None`.
+/// a different ID at `port`, or `None`. Returns `None` as well if the bootloader appears but
+/// disconnects and does not come back.
 fn wait_for_checker(host: &mut dyn Host, port: &str, firmware_id: UsbId) -> Option<UsbDevice> {
     fn at_port(host: &mut dyn Host, port: &str) -> Vec<UsbDevice> {
         let mut devices = host.devices();
@@ -449,10 +459,12 @@ fn wait_for_checker(host: &mut dyn Host, port: &str, firmware_id: UsbId) -> Opti
             .iter()
             .find(|device| device.id == BOOTLOADER_ID || device.id == firmware_id);
         if let Some(device) = found {
-            if device.id == BOOTLOADER_ID {
-                host.sleep(Duration::from_millis(500));
+            if device.id != BOOTLOADER_ID {
+                return Some(device.clone());
             }
-            return Some(device.clone());
+            // The bootloader can disconnect again immediately after connecting.
+            host.sleep(Duration::from_millis(500));
+            return wait_at_port(host, port, BOOTLOADER_ID, LEAVE_TIMEOUT).ok();
         }
         if host.now() >= deadline {
             return devices.into_iter().next();
@@ -475,31 +487,32 @@ fn wait_for_replug(
     firmware: Option<UsbId>,
     report: &mut dyn FnMut(Event),
 ) -> Result<UsbDevice, Cause> {
-    fn bootloaders(host: &mut dyn Host) -> Vec<UsbDevice> {
-        let mut devices = host.devices();
-        devices.retain(|device| device.id == BOOTLOADER_ID);
-        devices
+    fn is_bootloader(device: &UsbDevice) -> bool {
+        device.id == BOOTLOADER_ID
     }
 
     report(Event::Replug);
     let deadline = host.now() + REPLUG_TIMEOUT;
-    let mut others = bootloaders(host);
+    let mut others = host.devices();
     others.retain(|device| device.port != port);
-    let mut used: Vec<_> = host
+    let used: Vec<_> = others.iter().map(|device| device.port.clone()).collect();
+    others.retain(is_bootloader);
+    while host
         .devices()
-        .into_iter()
-        .map(|device| device.port)
-        .collect();
-    used.retain(|used| used != port);
-    while bootloaders(host).iter().any(|device| device.port == port) {
+        .iter()
+        .any(|device| is_bootloader(device) && device.port == port)
+    {
         if host.now() >= deadline {
             return Err(Cause::NotReplugged);
         }
         host.sleep(POLL_INTERVAL);
     }
     while host.now() < deadline {
-        let mut back = bootloaders(host);
-        back.retain(|device| !others.contains(device));
+        // Take one device snapshot for both checks so a bootloader connecting mid-poll is not
+        // mistaken for a different device at `port`.
+        let devices = host.devices();
+        let mut back = devices.clone();
+        back.retain(|device| is_bootloader(device) && !others.contains(device));
         match back.len() {
             0 => {}
             1 => {
@@ -508,7 +521,6 @@ fn wait_for_replug(
             }
             _ => return Err(Cause::SeveralFound(back)),
         }
-        let devices = host.devices();
         match firmware {
             Some(id) => {
                 let found = devices.into_iter().find(|device| {
@@ -737,12 +749,6 @@ impl Session {
             DataFlash::Erase => vec![0; DATA_FLASH_SIZE],
             DataFlash::Write(data) => data.clone(),
         };
-        if expected.len() != DATA_FLASH_SIZE {
-            return Err(Cause::UnexpectedReply(format!(
-                "{} bytes of data flash to write",
-                expected.len()
-            )));
-        }
         // The bootloader returns the status of the last erased page.
         let reply = self.transfer(DATA_ERASE, &[(DATA_FLASH_SIZE / 1024) as u8], ERASE_TIMEOUT)?;
         if reply[4] != 0 {

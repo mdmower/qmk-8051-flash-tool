@@ -2,6 +2,7 @@
 
 //! Runs keyboard backup and flash jobs, including user prompts along the way.
 
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -410,9 +411,15 @@ fn save_backup(
 ) -> Result<PathBuf, Stop> {
     let file = NewFile::dated(folder, name)?;
     let mut host = CancelableHost { host, cancel };
-    let backup = operation::back_up(&mut host, &mut |event| monitor.event(event));
-    cancel.check()?;
-    let backup = backup?;
+    let backup = match operation::back_up(&mut host, &mut |event| monitor.event(event)) {
+        Err(error) if is_canceled(&error) => return Err(Stop::Canceled),
+        backup => backup?,
+    };
+    // Skip the cancel check if the keyboard did not restart so the job still tells the user to
+    // replug it.
+    if backup.restarted {
+        cancel.check()?;
+    }
     save(file, &backup.flash, backup.restarted, monitor)
 }
 
@@ -424,9 +431,10 @@ fn save_settings(
     monitor: &mut dyn Monitor,
 ) -> Result<PathBuf, Stop> {
     let file = NewFile::dated(folder, &format!("{}_settings", model.target))?;
-    let saved = settings::back_up(host, &mut |event| monitor.event(event));
-    cancel.check()?;
-    let saved = saved?;
+    let saved = settings::back_up(host, &mut |event| monitor.event(event))?;
+    if saved.restarted {
+        cancel.check()?;
+    }
     save(file, &saved.file, saved.restarted, monitor)
 }
 
@@ -500,10 +508,26 @@ struct CancelableHid {
     cancel: Cancel,
 }
 
+/// Marker error returned by `CancelableHid` after cancellation.
+#[derive(Debug)]
+struct Canceled;
+
+impl fmt::Display for Canceled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "canceled")
+    }
+}
+
+impl std::error::Error for Canceled {}
+
+fn is_canceled(error: &Error) -> bool {
+    matches!(&error.cause, Cause::Usb(error) if error.get_ref().is_some_and(|inner| inner.is::<Canceled>()))
+}
+
 impl HidDevice for CancelableHid {
     fn write(&mut self, report: &[u8]) -> io::Result<()> {
         if self.cancel.is_set() {
-            return Err(io::Error::other("canceled"));
+            return Err(io::Error::other(Canceled));
         }
         self.hid.write(report)
     }

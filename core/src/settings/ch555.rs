@@ -61,7 +61,7 @@ fn back_up_flash(host: &mut dyn Host, report: &mut dyn FnMut(Event)) -> Result<V
     let changing = written_by_firmware(&backup);
     for _ in 0..REREADS {
         let again = read_range(host, hid.as_mut(), changing.clone(), &mut |done, total| {
-            report(Event::Verifying { done, total });
+            report(Event::Reading { done, total });
         })?;
         if backup[changing.clone()] == again {
             return Ok(backup);

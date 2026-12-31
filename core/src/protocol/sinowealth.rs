@@ -66,18 +66,11 @@ fn read_flash(
 ) -> Result<Vec<u8>, Cause> {
     let device = start_bootloader(host, firmware, report)?;
     let mut session = Session::open(host, &device)?;
-    session.command(ENABLE_FIRMWARE, 0)?;
-    let mut read = |start| {
-        session.read(0, FLASH_SIZE, &mut |done| {
-            report(Event::Reading {
-                done: start + done,
-                total: 2 * FLASH_SIZE,
-            });
-        })
-    };
-    let first = read(0)?;
-    let second = read(FLASH_SIZE)?;
+    let reads = read_twice(&mut session, report);
+    // Always reboot before propagating a read error; the firmware was not modified, so it will
+    // start normally.
     session.reboot();
+    let (first, second) = reads?;
     if first != second {
         return Err(Cause::ReadsDiffer);
     }
@@ -88,6 +81,22 @@ fn read_flash(
         return Err(not_the_bootloader(bootloader));
     }
     Ok(first)
+}
+
+fn read_twice(
+    session: &mut Session,
+    report: &mut dyn FnMut(Event),
+) -> Result<(Vec<u8>, Vec<u8>), Cause> {
+    session.command(ENABLE_FIRMWARE, 0)?;
+    let mut read = |start| {
+        session.read(0, FLASH_SIZE, &mut |done| {
+            report(Event::Reading {
+                done: start + done,
+                total: 2 * FLASH_SIZE,
+            });
+        })
+    };
+    Ok((read(0)?, read(FLASH_SIZE)?))
 }
 
 /// Writes an image, reads it back to verify, and waits for `firmware_id` to appear. The

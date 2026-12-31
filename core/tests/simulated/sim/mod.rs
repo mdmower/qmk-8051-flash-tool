@@ -133,6 +133,8 @@ pub enum Fault {
     During,
     /// After the request is processed, before the reply arrives.
     After,
+    /// The request fails before reaching the keyboard, leaving the keyboard connected.
+    Stall,
 }
 
 struct Board {
@@ -215,9 +217,13 @@ impl State {
         self.requests.push(request.clone());
         let now = self.now;
         let board = &mut self.boards[board];
-        if fault == Some(Fault::Before) {
-            board.unplug();
-            return Err(io::ErrorKind::NotConnected.into());
+        match fault {
+            Some(Fault::Before) => {
+                board.unplug();
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            Some(Fault::Stall) => return Err(io::ErrorKind::BrokenPipe.into()),
+            _ => {}
         }
         board.chip.set_power_failing(fault == Some(Fault::During));
         let reply = board.chip.request(&request, now);

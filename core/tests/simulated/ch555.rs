@@ -374,6 +374,36 @@ fn reports_firmware_that_does_not_start() {
 }
 
 #[test]
+fn reports_firmware_with_another_usb_id() {
+    let other = keyboard("k582").qmk_id;
+    let world = bootloader_world(false);
+    world.ch555().firmware = vec![(ch555_qmk(qmk_id(), IMAGE_LEN), other)];
+    let error = update(&world).unwrap_err();
+    assert!(
+        matches!(error.cause, Cause::OtherId { expected, found } if expected == qmk_id() && found == other),
+        "{error}"
+    );
+    assert_eq!(error.keyboard, KeyboardState::Written);
+    assert_holds(&world, &image());
+}
+
+#[test]
+fn checks_the_data_flash_length_before_erasing() {
+    let world = bootloader_world(true);
+    let before = world.flash();
+    let error = wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Write(vec![0; DATA_FLASH_SIZE - 1]),
+        qmk_id(),
+        &mut no_replug,
+    )
+    .unwrap_err();
+    assert_eq!(error.keyboard, KeyboardState::Unchanged);
+    assert!(world.flash() == before);
+}
+
+#[test]
 fn installs_over_stock_firmware() {
     for reads_after_jump in [true, false] {
         let world = stock_world(reads_after_jump);
@@ -459,7 +489,9 @@ fn does_not_write_to_another_keyboard_after_the_replug() {
     let world = replug_world();
     let mut other = ch555_chip(false);
     other.uid[0] ^= 0xFF;
-    other.flash[..CODE_SIZE].fill(0);
+    // Zeroing the first two bytes makes power-up enter the bootloader while leaving the rest of
+    // code flash populated, so an unintended erase would alter it.
+    other.flash[..2].fill(0);
     let other_flash = other.flash.clone();
     let events = world.clone();
     let other = std::cell::Cell::new(Some(other));

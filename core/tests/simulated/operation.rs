@@ -5,7 +5,6 @@ use std::io;
 use std::rc::Rc;
 
 use flash_core::image::Format;
-use flash_core::image::ch555::CODE_SIZE;
 use flash_core::protocol::{evision, sinowealth, wch};
 use flash_core::recording::{Log, RecordingHost};
 use flash_core::settings::DataFlash;
@@ -141,7 +140,9 @@ fn does_not_retry_with_another_keyboard() {
     world.press_fn_esc();
     let mut other = ch555_chip(false);
     other.uid[0] ^= 1;
-    other.flash[..CODE_SIZE].fill(0);
+    // Zeroing the first two bytes makes power-up enter the bootloader while leaving the rest of
+    // code flash populated, so an unintended erase would alter it.
+    other.flash[..2].fill(0);
     let before = other.flash.clone();
     let mut other = Some(other);
     let mut report = |event| match event {
