@@ -128,14 +128,24 @@ fn keeps_the_via_layout_if_the_new_firmware_stores_it_the_same_way() {
     assert!(data(&merged)[..0x3000] == *data(&new));
     assert_eq!(settings::notices(&merged, &file), Vec::<&str>::new());
 
-    // Different arrangement, or a saved date that does not match the firmware that wrote the
-    // layout.
-    let other = firmware(&via_image("2026-12-28", ARRANGEMENT ^ 1));
+    // A saved date that does not match the firmware that wrote the layout.
     let file_from_other_build = back_up(&running(&via_image("2026-12-20", ARRANGEMENT)));
-    for (new, file) in [(&other, &file), (&new, &file_from_other_build)] {
-        let merged = settings::merge(new, file).unwrap();
-        assert_eq!(loaded(&merged), Some(eeprom()));
-        assert!(settings::via_resets_layout(&merged, file));
+    let merged = settings::merge(&new, &file_from_other_build).unwrap();
+    assert_eq!(loaded(&merged), Some(eeprom()));
+    assert!(settings::via_resets_layout(&merged, &file_from_other_build));
+}
+
+#[test]
+fn resets_the_via_layout_if_the_new_firmware_stores_it_differently() {
+    let file = back_up(&running(&via_image("2026-12-19", ARRANGEMENT)));
+    let mut expected = eeprom();
+    expected[VIA_MAGIC..VIA_MAGIC + 3].fill(0xFF);
+    // Also test a build from the same day, whose layout VIA would otherwise keep.
+    for date in ["2026-12-28", "2026-12-19"] {
+        let new = firmware(&via_image(date, ARRANGEMENT ^ 1));
+        let merged = settings::merge(&new, &file).unwrap();
+        assert_eq!(loaded(&merged), Some(expected.clone()), "{date}");
+        assert!(settings::via_resets_layout(&merged, &file), "{date}");
     }
 }
 
@@ -170,6 +180,20 @@ fn replaces_the_settings_in_a_backup() {
     let merged = settings::merge(&backup, &back_up(&world)).unwrap();
     assert_eq!(merged.kind(), Kind::Backup);
     assert_eq!(loaded(&merged), Some(other));
+}
+
+#[test]
+fn removes_the_settings_from_firmware_cut_from_a_backup() {
+    let world = running(&via_image("2026-12-19", ARRANGEMENT));
+    let cut = firmware(&back_up(&world)[..CODE_SIZE]);
+    assert_eq!(cut.kind(), Kind::Firmware);
+    assert!(loaded(&cut).is_some());
+    let reset = settings::reset(&cut).unwrap();
+    assert_eq!(loaded(&reset), None);
+    assert!(data(&reset)[..STORE] == data(&cut)[..STORE]);
+
+    let release = firmware(&via_image("2026-12-19", ARRANGEMENT));
+    assert!(data(&settings::reset(&release).unwrap()) == data(&release));
 }
 
 #[test]

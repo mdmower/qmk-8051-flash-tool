@@ -7,7 +7,7 @@ use super::ImageError;
 pub fn parse(text: &[u8], limit: usize) -> Result<Vec<u8>, ImageError> {
     let mut data = Vec::new();
     let mut base = 0;
-    for (index, line) in text.split(|&byte| byte == b'\n').enumerate() {
+    for (index, line) in lines(text).enumerate() {
         let line = line.trim_ascii();
         if line.is_empty() {
             continue;
@@ -48,6 +48,27 @@ pub fn parse(text: &[u8], limit: usize) -> Result<Vec<u8>, ImageError> {
     Ok(data)
 }
 
+/// Iterates over lines in `text`, accepting LF, CRLF, or CR endings.
+fn lines(mut text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let end = text
+            .iter()
+            .position(|&byte| byte == b'\n' || byte == b'\r')
+            .unwrap_or(text.len());
+        let line = &text[..end];
+        let ending = match text[end..] {
+            [b'\r', b'\n', ..] => 2,
+            [] => 0,
+            _ => 1,
+        };
+        text = &text[end + ending..];
+        Some(line)
+    })
+}
+
 fn record(line: &[u8]) -> Option<Vec<u8>> {
     let (pairs, []) = line.strip_prefix(b":")?.as_chunks::<2>() else {
         return None;
@@ -71,6 +92,24 @@ mod tests {
         let text = b":0200020003FEFD\r\n:0200000001020B\n:00000001FF\n";
         let text = fix_checksums(text);
         assert_eq!(parse(&text, 16), Ok(vec![0x01, 0x02, 0x03, 0xFE]));
+    }
+
+    #[test]
+    fn reads_every_line_ending() {
+        let text = fix_checksums(b":0200000001020B\n:00000001FF\n");
+        for ending in ["\n", "\r\n", "\r"] {
+            let text = String::from_utf8(text.clone())
+                .unwrap()
+                .replace("\r\n", ending);
+            assert_eq!(
+                parse(text.as_bytes(), 16),
+                Ok(vec![0x01, 0x02]),
+                "{ending:?}"
+            );
+        }
+        let mut text = fix_checksums(b":0200000001020B\n");
+        text.extend(b"\r\nhello\r\n");
+        assert_eq!(parse(&text, 16), Err(ImageError::HexRecord { line: 3 }));
     }
 
     #[test]

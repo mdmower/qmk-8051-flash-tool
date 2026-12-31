@@ -61,7 +61,7 @@ impl Firmware {
             keyboards_for(&usb_ids_in(flash)).ok_or(FirmwareError::UnknownKeyboard)?;
         let image = match keyboards[0].mcu {
             Mcu::Ch555 => Image::Ch555(ch555::Image::parse(flash)?),
-            Mcu::Sh68f90a => Image::Sh68f90a(sh68f90a::Image::parse(flash, Format::Binary)?),
+            Mcu::Sh68f90a => Image::Sh68f90a(sh68f90a::Image::parse(bytes, format)?),
         };
         Ok(Self {
             image,

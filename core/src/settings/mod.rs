@@ -104,9 +104,6 @@ pub fn reset(firmware: &Firmware) -> Result<Firmware, SettingsError> {
     if !firmware.is_qmk() {
         return Err(SettingsError::StockFirmware);
     }
-    if firmware.kind() == Kind::Firmware {
-        return Ok(firmware.clone());
-    }
     let reset = with_contents(firmware, without_settings(firmware)?)?;
     Ok(match reset.image() {
         Image::Ch555(image) => reset.with_image(Image::Ch555(image.with_data_flash(None))),
@@ -152,19 +149,20 @@ fn settings_file(firmware: &Firmware, file: &[u8]) -> Result<Firmware, SettingsE
     Ok(saved)
 }
 
-/// Returns the firmware region of `firmware`, clearing any settings store if `firmware` is a
-/// backup.
+/// Returns the firmware region of `firmware` with any settings store zeroed out. Even a plain
+/// firmware file can contain a store if it was cut from a backup.
 fn without_settings(firmware: &Firmware) -> Result<Vec<u8>, SettingsError> {
     let mut data = contents(firmware.image()).to_vec();
-    if firmware.kind() == Kind::Backup {
-        let format = store::Format::for_mcu(firmware.mcu());
-        let slot_len = match Record::find(&data) {
-            Some(record) => format.store(&record),
-            None => format.newest(&data)?.map(|slot| slot.len),
-        };
-        if let Some(slot_len) = slot_len {
-            data[format.start(slot_len)..format.end].fill(0);
-        }
+    let format = store::Format::for_mcu(firmware.mcu());
+    let slot_len = match Record::find(&data) {
+        Some(record) => format.store(&record),
+        None => format.newest(&data)?.map(|slot| slot.len),
+    };
+    let end = format.end.min(data.len());
+    if let Some(slot_len) = slot_len
+        && let Some(store) = data.get_mut(format.start(slot_len)..end)
+    {
+        store.fill(0);
     }
     Ok(data)
 }
@@ -173,9 +171,7 @@ fn with_contents(firmware: &Firmware, data: Vec<u8>) -> Result<Firmware, Setting
     let image = match firmware.image() {
         Image::Ch555(image) => Image::Ch555(image.with_data(data).map_err(SettingsError::Backup)?),
         Image::Sh68f90a(image) => {
-            let mut image = image.clone();
-            image.firmware_mut().copy_from_slice(&data);
-            Image::Sh68f90a(image)
+            Image::Sh68f90a(image.with_firmware(data).map_err(SettingsError::Backup)?)
         }
     };
     Ok(firmware.with_image(image))
@@ -184,7 +180,8 @@ fn with_contents(firmware: &Firmware, data: Vec<u8>) -> Result<Firmware, Setting
 /// Replaces the VIA build date in the slot at `address` with the build date from `data` so VIA
 /// preserves the saved layout, provided `source` and `data` share the same VIA layout arrangement.
 /// Leaves the saved date unchanged if it does not already match `source`, since VIA would reset the
-/// layout anyway.
+/// layout anyway. When the arrangements differ, invalidates the saved date so VIA resets the
+/// layout.
 fn keep_via_layout(
     data: &mut [u8],
     address: usize,
@@ -202,10 +199,20 @@ fn keep_via_layout(
         return;
     };
     let at = address + new.via_magic;
-    if !is_same || at + old_date.len() > address + new.size || data[at..at + 3] != old_date {
+    let end = at + new_date.len();
+    if new.via_magic == 0 || end > address + new.size.min(slot_len) {
         return;
     }
-    data[at..at + 3].copy_from_slice(&new_date);
+    if is_same {
+        if data[at..end] != old_date {
+            return;
+        }
+        data[at..end].copy_from_slice(&new_date);
+    } else {
+        // VIA's magic only encodes the build date (year, month, day), so a different build from the
+        // same day would otherwise keep an incompatible layout.
+        data[at..end].fill(0xFF);
+    }
     format.reseal(&mut data[address..address + slot_len]);
 }
 

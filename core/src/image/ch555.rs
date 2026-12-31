@@ -2,6 +2,7 @@
 
 use super::{ImageError, Kind, LJMP, be16, find, usb_ids_in};
 use crate::host::UsbId;
+use crate::keyboard::{KEYBOARDS, Mcu};
 
 /// Size of the firmware region. Data flash starts at this address, with the WCH bootloader
 /// above it.
@@ -45,6 +46,13 @@ impl Image {
             FLASH_SIZE => {
                 if !is_jump(bytes[0]) {
                     return Err(ImageError::NoResetJump);
+                }
+                // Full-flash images with a QMK USB ID contain QMK firmware; all others are stock
+                // backups, which rely on the Evision bootloader to start the stock firmware.
+                if has_qmk_id(&bytes[..CODE_SIZE]) {
+                    check_firmware(&bytes[..CODE_SIZE])?;
+                } else {
+                    check_stock_backup(bytes)?;
                 }
                 Kind::Backup
             }
@@ -107,6 +115,14 @@ impl Image {
     pub fn usb_ids(&self) -> &[UsbId] {
         &self.usb_ids
     }
+}
+
+fn has_qmk_id(firmware: &[u8]) -> bool {
+    usb_ids_in(firmware).iter().any(|&id| {
+        KEYBOARDS
+            .iter()
+            .any(|keyboard| keyboard.mcu == Mcu::Ch555 && keyboard.qmk_id == id)
+    })
 }
 
 fn is_jump(opcode: u8) -> bool {

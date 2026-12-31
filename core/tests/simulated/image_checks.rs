@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use flash_core::Firmware;
 use flash_core::image::sh68f90a::{FIRMWARE_SIZE, MARKER};
 use flash_core::image::{Format, ImageError, Kind, ch555, sh68f90a};
 
@@ -52,10 +53,33 @@ fn ch555_cases() -> Vec<(&'static str, Vec<u8>, Option<ImageError>)> {
         ),
         (
             "no call of the bootloader",
-            no_bootloader_call,
+            no_bootloader_call.clone(),
             Some(ImageError::NoBootloaderEntry),
         ),
+        (
+            "full flash with a QMK ID and no call of the bootloader",
+            full_flash(&no_bootloader_call),
+            Some(ImageError::NoBootloaderEntry),
+        ),
+        ("full flash with a QMK ID", full_flash(&image()), None),
+        (
+            "backup without a boot marker",
+            changed(ch555_stock(), 0x27C0, &[0]),
+            Some(ImageError::NoBootMarker),
+        ),
+        (
+            "backup without the Evision bootloader",
+            changed(ch555_stock(), 0x10E0, &[0]),
+            Some(ImageError::NoBootloader),
+        ),
     ]
+}
+
+/// Zero-pads a CH555 image out to the full 64 KB flash size.
+fn full_flash(image: &[u8]) -> Vec<u8> {
+    let mut flash = image.to_vec();
+    flash.resize(ch555::FLASH_SIZE, 0);
+    flash
 }
 
 fn sh68f90a_cases() -> Vec<(&'static str, Vec<u8>, Option<ImageError>)> {
@@ -95,6 +119,21 @@ fn sh68f90a_cases() -> Vec<(&'static str, Vec<u8>, Option<ImageError>)> {
             "jump outside the firmware",
             changed(image(), 0, &[0x02, 0xEF, 0xFB]),
             Some(ImageError::ResetTarget(0xEFFB)),
+        ),
+        (
+            "jump to the bootloader's own jump",
+            changed(image(), 0, &[0x02, 0x00, 0x02]),
+            Some(ImageError::ResetLoop(0x0002)),
+        ),
+        (
+            "jump into a reserved range",
+            changed(image(), 0, &[0x02, 0x51, 0x07]),
+            Some(ImageError::ResetLoop(0x5107)),
+        ),
+        (
+            "jump past the bootloader's own jump",
+            changed(image(), 0, &[0x02, 0x00, 0x03]),
+            None,
         ),
         (
             "data at the marker",
@@ -187,6 +226,18 @@ fn reads_hex_and_binary_files_alike() {
     assert_eq!(hex.usb_ids(), [id]);
     assert_eq!(Format::from_file_name("A.HEX"), Format::IntelHex);
     assert_eq!(Format::from_file_name("a.bin"), Format::Binary);
+}
+
+#[test]
+fn pads_hex_files_that_end_in_the_bootloader() {
+    let backup = [
+        sh68f90a_firmware(keyboard("k668").qmk_id, 0xD800),
+        sinowealth_bootloader(),
+    ]
+    .concat();
+    let hex = intel_hex(&backup[..0xF800]);
+    let firmware = Firmware::parse(&hex, Format::IntelHex).unwrap();
+    assert_eq!(firmware.kind(), Kind::Backup);
 }
 
 #[test]

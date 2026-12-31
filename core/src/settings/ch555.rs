@@ -165,8 +165,8 @@ fn read(
 
 /// Finds the settings slot that the firmware in `flash` (the full firmware region) would load,
 /// moves it to the first slot of the store, and clears the second slot so the end of the firmware
-/// region is empty. Returns `false` if `flash` has no settings record for a store at the end of the
-/// region.
+/// region is empty. Leaves `flash` unchanged if it has no settings record for a store at the end of
+/// the region, and returns whether a slot was moved.
 pub(crate) fn move_to_first_slot(flash: &mut [u8]) -> bool {
     let format = store::CH555;
     let Some(slot_len) = Record::find(flash).and_then(|record| format.store(&record)) else {
@@ -176,11 +176,13 @@ pub(crate) fn move_to_first_slot(flash: &mut [u8]) -> bool {
         return false;
     }
     let first = format.start(slot_len);
-    if let Ok(Some(Slot { address, len })) = format.newest(flash)
-        && address != first
-    {
-        flash.copy_within(address..address + len, first);
-    }
+    let moved = match format.newest(flash) {
+        Ok(Some(Slot { address, len })) if address != first => {
+            flash.copy_within(address..address + len, first);
+            true
+        }
+        _ => false,
+    };
     flash[first + slot_len..].fill(0);
-    true
+    moved
 }

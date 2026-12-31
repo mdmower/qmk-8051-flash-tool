@@ -280,14 +280,19 @@ fn moves_the_newest_settings_to_the_first_slot() {
 
         let world = bootloader_world(false);
         world.ch555().firmware.push((code.clone(), qmk_id()));
+        let mut moved = false;
         wch::flash(
             &mut world.clone(),
             &image,
             &DataFlash::Keep,
             qmk_id(),
-            &mut no_replug,
+            &mut |event| {
+                moved |= matches!(&event, Event::Detail(detail) if detail.starts_with("Moved"));
+                no_replug(event);
+            },
         )
         .unwrap();
+        assert_eq!(moved, std::ptr::eq(loaded, &newer));
         let written = world.flash();
         assert!(written[..STORE] == flash[..STORE]);
         assert!(

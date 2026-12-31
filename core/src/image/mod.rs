@@ -36,11 +36,15 @@ impl Format {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageError {
     Size(usize),
-    HexRecord { line: usize },
+    HexRecord {
+        line: usize,
+    },
     NoData,
     OutsideFlash,
     NoResetJump,
     ResetTarget(u16),
+    /// The reset vector jumps into code that re-enters the bootloader.
+    ResetLoop(u16),
     InterruptVector(u16),
     NoBootloaderEntry,
     NoBootloader,
@@ -64,6 +68,11 @@ impl fmt::Display for ImageError {
                     "The image starts with a jump to 0x{address:04X}, which is outside the firmware"
                 )
             }
+            Self::ResetLoop(address) => write!(
+                f,
+                "The image starts with a jump to 0x{address:04X}, which would start the bootloader \
+                 instead of the firmware"
+            ),
             Self::InterruptVector(address) => {
                 write!(f, "Invalid interrupt vector at 0x{address:04X}")
             }
