@@ -12,7 +12,9 @@ mod settings_record;
 mod sh68f90a;
 mod sim;
 
-use flash_core::{Error, Event, KeyboardState};
+use flash_core::image::ch555::PAGE;
+use flash_core::protocol::{evision, sinowealth, wch};
+use flash_core::{Error, Event, KeyboardState, UsbId};
 
 use sim::{Fault, World};
 
@@ -34,9 +36,24 @@ fn pull_the_cable_at_every_request(
     expected: &dyn Fn(&World),
 ) {
     let world = new_world();
+    world.replug();
+    let starts_as = world.usb_id();
+
+    let world = new_world();
     operation(&world).unwrap();
     expected(&world);
+    let done = world.flash();
+    let firmware = world.usb_id();
     let requests = world.take_requests();
+    let is_bootloader = |id: Option<UsbId>| {
+        [
+            wch::BOOTLOADER_ID,
+            evision::BOOTLOADER_ID,
+            sinowealth::BOOTLOADER_ID,
+        ]
+        .map(Some)
+        .contains(&id)
+    };
 
     for fault in [Fault::Before, Fault::During, Fault::After] {
         for (index, request) in requests.iter().enumerate() {
@@ -55,20 +72,38 @@ fn pull_the_cable_at_every_request(
                 KeyboardState::Unchanged | KeyboardState::AlreadyInBootloader => {
                     assert!(world.flash() == before, "{}", at());
                 }
+                // Everything after the first page already matches the finished image.
+                KeyboardState::FirstPageIncomplete => {
+                    assert!(world.flash()[PAGE..] == done[PAGE..], "{}", at());
+                }
                 KeyboardState::Written => expected(&world),
-                KeyboardState::NeedsFlash
-                | KeyboardState::FirstPageIncomplete
-                | KeyboardState::Unconfirmed
-                | KeyboardState::Started => {}
+                KeyboardState::Started => assert_eq!(world.usb_id(), firmware, "{}", at()),
+                KeyboardState::NeedsFlash | KeyboardState::Unconfirmed => {}
             }
 
             world.replug();
-            if fault == Fault::During && world.usb_id().is_none() {
+            let id = world.usb_id();
+            if fault == Fault::During && id.is_none() {
                 // The keyboard can only be lost while the first page is being written.
                 assert_eq!(state, KeyboardState::FirstPageIncomplete, "{}", at());
                 continue;
             }
-            assert!(world.usb_id().is_some(), "{}", at());
+            match state {
+                KeyboardState::Unchanged => assert_eq!(id, starts_as, "{}", at()),
+                // The erase request may never have reached the keyboard, leaving the original
+                // firmware intact.
+                KeyboardState::NeedsFlash => assert!(
+                    is_bootloader(id) || id == starts_as && world.flash() == before,
+                    "{}: {id:?}",
+                    at()
+                ),
+                KeyboardState::Unconfirmed => assert!(
+                    is_bootloader(id) || id == firmware && world.flash() == done,
+                    "{}: {id:?}",
+                    at()
+                ),
+                _ => assert!(id.is_some(), "{}", at()),
+            }
             if state != KeyboardState::Written {
                 retry(&world).unwrap_or_else(|error| panic!("{}: {error}", at()));
             }

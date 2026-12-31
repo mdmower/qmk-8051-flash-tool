@@ -158,6 +158,8 @@ fn write_image(
     if let Some(address) = (0..total).find(|&at| written[at] != firmware[at]) {
         return Err(Cause::Mismatch { address });
     }
+    // Even if ENABLE_FIRMWARE fails, the bootloader may have already enabled the firmware.
+    *keyboard = KeyboardState::Unconfirmed;
     session.command(ENABLE_FIRMWARE, 0)?;
     *keyboard = KeyboardState::Written;
     session.reboot();

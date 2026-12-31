@@ -221,9 +221,10 @@ pub enum KeyboardState {
     /// The firmware is complete, but the keyboard did not start it before the timeout. A replug
     /// will start it.
     Written,
-    /// The image was written for the keyboard to verify on restart, but the outcome is unknown. If
-    /// verification succeeded, replugging will start the firmware; otherwise, the keyboard will
-    /// stay in the bootloader until another flash succeeds.
+    /// The image was written, but whether the keyboard accepted it is unknown (either the keyboard
+    /// verifies it on restart, or the enable request failed). If it was accepted, replugging will
+    /// start the firmware; otherwise, the keyboard will stay in the bootloader until another flash
+    /// succeeds.
     Unconfirmed,
     /// The firmware started, but CH555 data flash could not be verified against what was written.
     Started,
@@ -257,8 +258,8 @@ impl Error {
                 Unplug it and plug it back in."
                 .to_owned(),
             KeyboardState::Unconfirmed => format!(
-                "The keyboard may not have finished checking the firmware. Unplug it and plug it \
-                 back in. If it still doesn't work, {retry}"
+                "The firmware was written, but the keyboard may not have accepted it. Unplug it \
+                 and plug it back in. If it still doesn't work, {retry}"
             ),
             KeyboardState::Started => format!(
                 "The new firmware is running, but its lighting and keyboard settings may not be \
