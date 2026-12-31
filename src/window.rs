@@ -169,7 +169,9 @@ impl Window {
     fn poll_driver_check(&mut self) {
         let problem = match self.driver_check.as_ref().map(Receiver::try_recv) {
             Some(Ok(problem)) => problem,
-            Some(Err(TryRecvError::Disconnected)) => None,
+            // The driver check panicked. Treat the driver as missing to keep CH555 flashing
+            // blocked; the check will rerun when the window regains focus.
+            Some(Err(TryRecvError::Disconnected)) => Some(DriverProblem::NotInstalled),
             Some(Err(TryRecvError::Empty)) | None => return,
         };
         self.driver_check = None;
@@ -562,6 +564,9 @@ impl Window {
         if !can_close {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.asks_to_close = true;
+            // Reset any prior "Close anyway" confirmation so it does not apply to this close
+            // request.
+            self.closes_anyway = false;
         }
     }
 
@@ -871,6 +876,16 @@ fn driver_notice(problem: DriverProblem) -> Notice {
     }
 }
 
+/// Returns the current executable's file name, falling back to the package name; the two differ if
+/// the user renamed the downloaded file.
+#[cfg(target_os = "linux")]
+fn program_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| env!("CARGO_PKG_NAME").to_owned())
+}
+
 /// Builds the notice shown when `pkexec` fails to install the udev rules, including the `sudo`
 /// command to run `install-udev-rules` from a terminal.
 #[cfg(target_os = "linux")]
@@ -881,10 +896,6 @@ fn rules_notice(reason: String) -> Notice {
     Notice {
         title: "Couldn't install the udev rules",
         text: format!("{reason}\n\n{run}"),
-        command: Some(format!(
-            "sudo ./{} {}",
-            env!("CARGO_PKG_NAME"),
-            udev::COMMAND
-        )),
+        command: Some(format!("sudo ./{} {}", program_name(), udev::COMMAND)),
     }
 }

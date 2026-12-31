@@ -5,6 +5,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use flash_core::Event;
 use flash_core::recording::Log;
@@ -37,6 +38,22 @@ const CHECKING: u8 = 4;
 /// Whether the cursor is at the end of an unfinished progress line.
 static IN_PROGRESS_LINE: AtomicBool = AtomicBool::new(false);
 
+/// Retry command for the current flash, printed by the Ctrl+C handler if interrupted after an
+/// erase.
+static RETRY: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_retry_command(command: String) {
+    *RETRY.lock().unwrap_or_else(PoisonError::into_inner) = Some(command);
+}
+
+/// Formats the retry clause for messages like "To try again, ...".
+fn retry() -> String {
+    match &*RETRY.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(command) => format!("run:\n  {command}"),
+        None => "run this command again.".to_owned(),
+    }
+}
+
 pub fn handle_ctrl_c() {
     // If registering the handler fails, fall back to the default Ctrl+C behavior (immediate
     // exit).
@@ -51,12 +68,13 @@ pub fn handle_ctrl_c() {
                 eprintln!("Unplug the keyboard and plug it back in to use it again.");
             }
             ERASED => {
-                eprintln!("The keyboard won't work until you run this command again.");
+                let retry = retry();
+                eprintln!("The keyboard won't work until it's flashed. To try again, {retry}");
             }
             CHECKING => {
+                let retry = retry();
                 eprintln!(
-                    "Unplug the keyboard and plug it back in. If it doesn't work, run this \
-                     command again."
+                    "Unplug the keyboard and plug it back in. If it still doesn't work, {retry}"
                 );
             }
             _ => {}

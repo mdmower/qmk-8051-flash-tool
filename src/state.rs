@@ -656,6 +656,9 @@ impl Run {
             }
             Message::Flashing => {
                 self.is_flashing = true;
+                // Clear the canceling state; a cancel arriving after the job's last check has no
+                // effect.
+                self.is_canceling = false;
                 self.prompt = None;
             }
             Message::Keyboards(_) | Message::Readable(..) | Message::Finished(_) => {}

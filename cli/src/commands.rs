@@ -14,7 +14,7 @@ use flash_core::{
 
 use crate::failure::Failure;
 use crate::files;
-use crate::screen::Ui;
+use crate::screen::{self, Ui};
 
 pub fn list(host: &mut dyn Host, ui: &mut dyn Ui) {
     let keyboards = connected::list(host);
@@ -148,13 +148,13 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
     } else {
         settings::data_flash(&firmware)
     };
+    let retry = retry_command(options, settings_file.as_deref());
+    screen::set_retry_command(retry.clone());
     let result = operation::flash(host, &firmware, &data_flash, &mut |event| {
         ui.event(event);
     });
     ui.finish();
-    result.map_err(|error| {
-        Failure::flash(&error, &retry_command(options, settings_file.as_deref()))
-    })?;
+    result.map_err(|error| Failure::flash(&error, &retry))?;
     ui.line("Done");
     Ok(())
 }
