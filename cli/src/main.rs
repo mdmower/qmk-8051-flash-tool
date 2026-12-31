@@ -158,6 +158,7 @@ fn run(command: Command) -> Result<(), Failure> {
                 yes: args.yes,
                 folder: Path::new("").to_owned(),
                 driver: driver_problem(),
+                program: program(),
             };
             with_log(&mut usb, log.clone(), |host| {
                 commands::flash(host, &options, &mut Screen::new(log))
@@ -175,11 +176,25 @@ fn require_udev_rules() -> Result<(), Failure> {
     #[cfg(target_os = "linux")]
     if !flash_device::udev::missing().is_empty() {
         let mut failure = Failure::from(flash_core::Cause::MissingUdevRules);
-        let command = format!("{} {}", env!("CARGO_PKG_NAME"), flash_device::udev::COMMAND);
+        let command = format!(
+            "{} {}",
+            commands::program(&program()),
+            flash_device::udev::COMMAND
+        );
         failure.help = vec![format!("To install them, run:\n  {command}")];
         return Err(failure);
     }
     Ok(())
+}
+
+/// Returns the program path as invoked (argv[0]), falling back to the package name. This keeps
+/// printed commands working from the same directory even if the binary was renamed or is not on
+/// PATH.
+fn program() -> String {
+    std::env::args_os().next().map_or_else(
+        || env!("CARGO_PKG_NAME").to_owned(),
+        |program| program.to_string_lossy().into_owned(),
+    )
 }
 
 /// Checks for the WCH bootloader's Windows driver before opening any device (see

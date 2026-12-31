@@ -18,6 +18,9 @@ pub trait Ui {
     /// Prompts the user to put a CH555 keyboard running QMK into bootloader mode.
     fn ask_for_bootloader(&mut self);
 
+    /// Called after `ask_for_bootloader` once the keyboard has entered bootloader mode.
+    fn bootloader_started(&mut self);
+
     fn event(&mut self, event: Event);
 
     /// Called when an event-reporting operation finishes.
@@ -30,6 +33,9 @@ const IDLE: u8 = 0;
 /// Keyboard is in bootloader mode; nothing has been erased yet.
 const IN_BOOTLOADER: u8 = 1;
 const WRITING: u8 = 2;
+/// The keyboard is entering bootloader mode. On a CH555 with stock firmware, this begins by erasing
+/// the Evision boot marker, so replugging after that point will no longer boot stock firmware.
+const STARTING_BOOTLOADER: u8 = 5;
 /// Flash is erased, and the next step waits for the user.
 const ERASED: u8 = 3;
 /// The keyboard is verifying the image on its own, so flashing may already be complete.
@@ -64,6 +70,10 @@ pub fn handle_ctrl_c() {
                 eprintln!("Can't stop while flashing the keyboard.");
                 return;
             }
+            STARTING_BOOTLOADER => {
+                eprintln!("Can't stop while the keyboard starts its bootloader.");
+                return;
+            }
             IN_BOOTLOADER => {
                 eprintln!("Unplug the keyboard and plug it back in to use it again.");
             }
@@ -81,6 +91,21 @@ pub fn handle_ctrl_c() {
         }
         process::exit(130);
     });
+}
+
+/// Maps `event` and the `current` activity state to the next activity state.
+fn activity(event: &Event, current: u8) -> u8 {
+    match event {
+        Event::StartingBootloader => STARTING_BOOTLOADER,
+        Event::Reading { .. } => IN_BOOTLOADER,
+        Event::Erasing | Event::Writing { .. } | Event::Verifying { .. } => WRITING,
+        Event::Checking | Event::ReleaseKeys => CHECKING,
+        // Once the checker has run, replugging may start the firmware.
+        Event::Replug if current == CHECKING => CHECKING,
+        Event::Replug | Event::Retrying { .. } => ERASED,
+        Event::StartingFirmware => IDLE,
+        Event::Detail(_) => current,
+    }
 }
 
 pub fn end_line() {
@@ -153,7 +178,10 @@ impl Ui for Screen {
         print!("{question} [y/N] ");
         let _ = io::stdout().flush();
         let mut answer = String::new();
-        let _ = io::stdin().lock().read_line(&mut answer);
+        // EOF or a read error leaves the prompt line without a trailing newline.
+        if !matches!(io::stdin().lock().read_line(&mut answer), Ok(1..)) {
+            println!();
+        }
         matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
     }
 
@@ -161,19 +189,13 @@ impl Ui for Screen {
         self.line("Press Fn+Esc on the keyboard to start the bootloader.");
     }
 
+    fn bootloader_started(&mut self) {
+        ACTIVITY.store(IN_BOOTLOADER, Ordering::SeqCst);
+    }
+
     fn event(&mut self, event: Event) {
         let current = ACTIVITY.load(Ordering::SeqCst);
-        let activity = match event {
-            Event::StartingBootloader | Event::Reading { .. } => IN_BOOTLOADER,
-            Event::Erasing | Event::Writing { .. } | Event::Verifying { .. } => WRITING,
-            Event::Checking | Event::ReleaseKeys => CHECKING,
-            // Once the checker has run, replugging may start the firmware.
-            Event::Replug if current == CHECKING => CHECKING,
-            Event::Replug | Event::Retrying { .. } => ERASED,
-            Event::StartingFirmware => IDLE,
-            Event::Detail(_) => current,
-        };
-        ACTIVITY.store(activity, Ordering::SeqCst);
+        ACTIVITY.store(activity(&event, current), Ordering::SeqCst);
         if let Some((step, progress)) = event.step() {
             self.step(step, progress);
         }
@@ -196,7 +218,10 @@ impl Ui for Screen {
                 } else {
                     format!("{attempts_left} attempts")
                 };
-                self.line(&format!("{error}. Trying again ({attempts} left)."));
+                self.line(&format!(
+                    "{error}. Trying again ({attempts} left). If the keyboard is unplugged, plug it \
+                     back in."
+                ));
             }
             Event::Detail(detail) => self.note(&detail),
             _ => {}
@@ -207,5 +232,23 @@ impl Ui for Screen {
         ACTIVITY.store(IDLE, Ordering::SeqCst);
         end_line();
         self.step = "";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a CH555 with stock firmware, bootloader entry continues after the stepping stone is
+    /// written, so Ctrl+C must remain blocked until the WCH bootloader starts erasing flash.
+    #[test]
+    fn blocks_ctrl_c_while_the_bootloader_starts() {
+        for current in [IDLE, WRITING] {
+            assert_eq!(
+                activity(&Event::StartingBootloader, current),
+                STARTING_BOOTLOADER
+            );
+        }
+        assert_eq!(activity(&Event::Erasing, STARTING_BOOTLOADER), WRITING);
     }
 }

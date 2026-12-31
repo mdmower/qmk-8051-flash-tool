@@ -69,6 +69,8 @@ impl Ui for FakeUi {
         self.world.press_fn_esc();
     }
 
+    fn bootloader_started(&mut self) {}
+
     fn event(&mut self, event: Event) {
         match event {
             Event::Replug => self.world.schedule_replug(0, "1-1"),
@@ -119,6 +121,7 @@ impl Setup {
             yes: false,
             folder: self.folder.path().to_owned(),
             driver: None,
+            program: "./qmk-8051-flash-cli".to_owned(),
         }
     }
 
@@ -207,7 +210,9 @@ fn asks_to_check_the_label_of_a_keyboard_running_stock_firmware() {
     let mut setup = Setup::new(sh68f90a_running(&stock, keyboard("k668").stock_id));
     setup.ui.declines = true;
     let options = setup.options(&k668_image("2026-12-19"));
-    setup.flash(&options).unwrap();
+    let failure = setup.flash(&options).unwrap_err();
+    assert!(failure.canceled);
+    assert_eq!(failure.to_string(), "Canceled");
     assert_eq!(setup.ui.questions.len(), 1);
     assert!(setup.ui.questions[0].contains("Check its label"));
 }
@@ -222,7 +227,7 @@ fn asks_before_installing_over_a_stock_backup_it_cannot_restore() {
     setup.ui.declines = true;
     let before = setup.world.flash();
     let options = setup.options(&k668_image("2026-12-19"));
-    setup.flash(&options).unwrap();
+    assert!(setup.flash(&options).unwrap_err().canceled);
     assert!(setup.ui.output().contains("won't be able to restore"));
     assert_eq!(setup.ui.questions.len(), 1);
     assert_eq!(setup.saved("k668_stock_").len(), 1);
@@ -248,15 +253,17 @@ fn does_not_flash_a_keyboard_moved_during_the_question() {
     assert_eq!(setup.world.flash(), ch555_stock());
 }
 
-/// Verifies that a POSIX shell parses the file name in the retry command back unchanged.
+/// Verifies that a POSIX shell parses the program and file name in the retry command back
+/// unchanged.
 #[cfg(unix)]
 #[test]
-fn quotes_the_file_in_the_retry_command() {
+fn quotes_the_program_and_file_in_the_retry_command() {
     let mut setup = Setup::new(k580_with_stock_firmware());
     setup.ui.moves_to = Some("1-2");
     let options = FlashOptions {
         file: setup.file("it's $HOME `id`.bin", &k580_image()),
         no_backup: true,
+        program: "./renamed $tool".to_owned(),
         ..setup.options(&k580_image())
     };
     let failure = setup.flash(&options).unwrap_err();
@@ -264,12 +271,12 @@ fn quotes_the_file_in_the_retry_command() {
     let command = help.lines().last().unwrap().trim();
     let output = std::process::Command::new("sh")
         .arg("-c")
-        .arg(format!("set -- {command}; printf '%s' \"$3\""))
+        .arg(format!("set -- {command}; printf '%s\\n%s' \"$1\" \"$3\""))
         .output()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        options.file.to_string_lossy(),
+        format!("{}\n{}", options.program, options.file.to_string_lossy()),
         "{command}"
     );
 }
@@ -280,7 +287,7 @@ fn does_not_overwrite_an_earlier_backup() {
     setup.ui.declines = true;
     let options = setup.options(&k580_image());
     for _ in 0..3 {
-        setup.flash(&options).unwrap();
+        assert!(setup.flash(&options).unwrap_err().canceled);
     }
     assert_eq!(setup.saved("k580_stock_").len(), 3);
     assert_eq!(setup.world.flash(), ch555_stock());

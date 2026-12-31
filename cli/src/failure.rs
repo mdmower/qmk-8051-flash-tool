@@ -13,6 +13,8 @@ use flash_core::{Cause, Error};
 pub struct Failure {
     pub message: String,
     pub help: Vec<String>,
+    /// Set when the user declined to continue, meaning the message is not an error.
+    pub canceled: bool,
 }
 
 impl Failure {
@@ -20,6 +22,14 @@ impl Failure {
         Self {
             message: message.into(),
             help: Vec::new(),
+            canceled: false,
+        }
+    }
+
+    pub fn canceled() -> Self {
+        Self {
+            canceled: true,
+            ..Self::new("Canceled")
         }
     }
 
@@ -43,8 +53,8 @@ impl Failure {
     /// Describes a failed flash. `retry` is the command to try again.
     pub fn flash(error: &Error, retry: &str) -> Self {
         Self {
-            message: error.to_string(),
             help: error.help(&format!("run:\n  {retry}")),
+            ..Self::new(error.to_string())
         }
     }
 }
@@ -52,8 +62,8 @@ impl Failure {
 impl From<Cause> for Failure {
     fn from(cause: Cause) -> Self {
         Self {
-            message: cause.to_string(),
             help: cause.help().map(str::to_owned).into_iter().collect(),
+            ..Self::new(cause.to_string())
         }
     }
 }
@@ -78,7 +88,11 @@ impl From<SettingsError> for Failure {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Error: {}", self.message)?;
+        if self.canceled {
+            write!(f, "{}", self.message)?;
+        } else {
+            write!(f, "Error: {}", self.message)?;
+        }
         for help in &self.help {
             write!(f, "\n{help}")?;
         }

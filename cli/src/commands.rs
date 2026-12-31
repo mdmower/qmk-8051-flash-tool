@@ -100,6 +100,8 @@ pub struct FlashOptions {
     pub folder: PathBuf,
     /// Driver problem from `flash_device::driver::check` on Windows, if any.
     pub driver: Option<DriverProblem>,
+    /// Command used to invoke the CLI, printed at the start of retry commands.
+    pub program: String,
 }
 
 pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Result<(), Failure> {
@@ -162,8 +164,7 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         ui.line(notice);
     }
     if !options.yes && !ui.confirm(&question(&firmware, &keyboard)) {
-        ui.line("Canceled");
-        return Ok(());
+        return Err(Failure::canceled());
     }
     let retry = retry_command(options, settings_file.as_deref());
     operation::check_unchanged(host, &keyboard).map_err(|cause| {
@@ -177,6 +178,7 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
     if operation::needs_bootloader_key(&keyboard) {
         ui.ask_for_bootloader();
         wait_for_bootloader(host);
+        ui.bootloader_started();
     }
     let data_flash = if options.keep_settings {
         DataFlash::Keep
@@ -245,7 +247,11 @@ fn wait_for_bootloader(host: &mut dyn Host) {
 
 fn retry_command(options: &FlashOptions, settings: Option<&Path>) -> String {
     let path = |path: &Path| quote(&path.to_string_lossy());
-    let mut command = format!("{} flash {}", env!("CARGO_PKG_NAME"), path(&options.file));
+    let mut command = format!(
+        "{} flash {}",
+        program(&options.program),
+        path(&options.file)
+    );
     if let Some(keymap) = &options.keymap {
         command += &format!(" --keymap {}", quote(keymap));
     }
@@ -253,6 +259,16 @@ fn retry_command(options: &FlashOptions, settings: Option<&Path>) -> String {
         command += &format!(" --settings {}", path(settings));
     }
     command
+}
+
+/// Formats `path` as the executable at the start of a printed command. On Windows, prepends `&`
+/// because PowerShell requires the call operator to invoke a quoted path.
+pub fn program(path: &str) -> String {
+    if cfg!(windows) {
+        format!("& {}", shell::powershell(path))
+    } else {
+        shell::posix(path)
+    }
 }
 
 /// Quotes an argument for the platform's shell (PowerShell on Windows, POSIX shell on Linux).
