@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use flash_core::files::{FileError, NewFile};
-use flash_core::image::{Kind, ch555};
+use flash_core::image::{Format, Kind, ch555};
 use flash_core::settings::{self, DataFlash, SettingsError};
 use flash_core::{
     BulkDevice, Cause, Connected, Error, Event, Firmware, HidChannel, HidDevice, Host, Keyboard,
@@ -225,11 +225,28 @@ pub fn run(
 
 /// Fails if the keyboard has changed since the window last listed it.
 fn check_keyboard(host: &mut dyn Host, expected: &Connected) -> Result<(), Stop> {
-    if connected::find(host)? == *expected {
-        Ok(())
-    } else {
-        Err(Cause::OtherKeyboard.into())
+    Ok(operation::check_unchanged(host, expected)?)
+}
+
+/// Fails like `check_keyboard` if the keyboard has changed before a flash job writes to it.
+///
+/// If a keyboard is connected, the failure also notes that nothing was written and names the button
+/// to click to try again. The label is computed from the keyboard connected now, since its state
+/// (for example, bootloader or QMK) may differ from what was listed and the window shows the button
+/// for that keyboard.
+fn check_before_writing(host: &mut dyn Host, job: &Flash) -> Result<(), Stop> {
+    let Err(cause) = operation::check_unchanged(host, &job.keyboard) else {
+        return Ok(());
+    };
+    let mut failure = Failure::from(cause);
+    if let Ok(keyboard) = connected::find(host) {
+        let action = Action::new(&job.firmware, keyboard.running);
+        failure.help.push(format!(
+            "Nothing was written to the keyboard. To try again, click {}.",
+            action.label()
+        ));
     }
+    Err(failure.into())
 }
 
 fn flash(
@@ -244,7 +261,7 @@ fn flash(
         folder,
         ..
     } = job;
-    check_keyboard(host, keyboard)?;
+    check_before_writing(host, job)?;
     operation::check_match(&job.firmware, keyboard)?;
 
     let backs_up = keyboard.running == Running::Stock && job.backs_up;
@@ -278,21 +295,39 @@ fn flash(
              restore it later.",
         );
     }
-    if !job.firmware.is_qmk() && job.firmware.keyboards().len() > 1 {
+    // Every stock firmware USB ID is shared with other keyboards, including unsupported ones.
+    if !job.firmware.is_qmk() {
         warnings.push(
             "The app can't tell which keyboard model a stock firmware backup is for. Only \
              continue if the backup came from this keyboard.",
         );
     }
-    confirm(&warnings, monitor)?;
+    if !warnings.is_empty() {
+        confirm(&warnings, monitor)?;
+        check_before_writing(host, job)?;
+    }
 
     if backs_up {
         monitor.start(Stage::BackUpStock);
         let name = format!("{}_stock", model.target);
         let path = save_backup(host, &name, folder, cancel, monitor)?;
-        if keyboard.mcu == Mcu::Ch555 {
-            ch555::check_stock_backup(&files::read(&path)?)
-                .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+        let backup = files::read(&path)?;
+        match keyboard.mcu {
+            Mcu::Ch555 => ch555::check_stock_backup(&backup)
+                .map_err(|error| Failure::new(format!("{}: {error}", path.display())))?,
+            // Restoring SH68F90A stock firmware runs the same validation as any other image, which
+            // can reject a backup from a keyboard with an unknown bootloader. Checking the backup
+            // now lets the user decide whether to continue before stock firmware is erased.
+            Mcu::Sh68f90a => {
+                if let Err(error) = Firmware::parse(&backup, Format::Binary) {
+                    let warning = format!(
+                        "The app saved the stock firmware, but it won't be able to restore this \
+                         backup later. {error}."
+                    );
+                    confirm(&[&warning], monitor)?;
+                    check_before_writing(host, job)?;
+                }
+            }
         }
     }
 
@@ -324,7 +359,11 @@ fn flash(
             }
             Err(error) => return Err(settings_failure(&job.settings, &error).into()),
         }
-        confirm(&settings::notices(&firmware, &file), monitor)?;
+        let notices = settings::notices(&firmware, &file);
+        if !notices.is_empty() {
+            confirm(&notices, monitor)?;
+            check_before_writing(host, job)?;
+        }
     }
     // Leave data flash untouched when keeping the current settings.
     let data_flash = if firmware.is_qmk() && job.settings == Settings::Keep {
@@ -346,7 +385,7 @@ fn flash(
         write
     });
     let mut has_written = false;
-    let result = operation::flash(host, &firmware, &data_flash, &mut |event| {
+    let result = operation::flash(host, keyboard, &firmware, &data_flash, &mut |event| {
         match event {
             Event::Writing { .. } => has_written = true,
             // The stepping stone is written, and the rest goes through the WCH bootloader.

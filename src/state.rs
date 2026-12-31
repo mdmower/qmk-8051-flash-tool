@@ -213,12 +213,10 @@ impl State {
         // A keyboard entering its bootloader is still the same model; stock firmware could be a
         // different keyboard plugged into the same port.
         let is_same = port == self.port && keyboard.running.is_bootloader();
-        self.model = match keyboard.keyboards.as_slice() {
-            [only] => Some(only),
-            candidates => self
-                .model
-                .filter(|model| is_same && candidates.contains(model)),
-        };
+        self.model = keyboard.model().or_else(|| {
+            self.model
+                .filter(|model| is_same && keyboard.keyboards.contains(model))
+        });
         self.port = port;
         self.check_readable();
     }
@@ -337,18 +335,24 @@ impl State {
         }
     }
 
-    pub fn settings(&self) -> Settings {
+    /// Returns the settings to flash, or `None` if the current settings couldn't be read and the
+    /// user must pick them.
+    pub fn settings(&self) -> Option<Settings> {
         let default = if self.is_backup() {
-            Settings::Backup
-        } else if self.offers_settings() && self.can_keep_settings() {
-            Settings::Keep
+            Some(Settings::Backup)
+        } else if !self.offers_settings() {
+            Some(Settings::Reset)
+        } else if self.can_keep_settings() {
+            Some(Settings::Keep)
+        } else if matches!(self.readable, Some(Readable::No(_))) {
+            None
         } else {
-            Settings::Reset
+            Some(Settings::Reset)
         };
         match &self.settings.selected {
             _ if !self.offers_settings() => default,
-            Some(Settings::Keep) if self.can_keep_settings() => Settings::Keep,
-            Some(selected @ (Settings::Reset | Settings::File(_))) => selected.clone(),
+            Some(Settings::Keep) if self.can_keep_settings() => Some(Settings::Keep),
+            Some(selected @ (Settings::Reset | Settings::File(_))) => Some(selected.clone()),
             _ => default,
         }
     }
@@ -360,7 +364,7 @@ impl State {
 
     pub fn settings_error(&self) -> Option<&str> {
         let error = self.settings.error.as_deref()?;
-        matches!(self.settings(), Settings::File(_)).then_some(error)
+        matches!(self.settings(), Some(Settings::File(_))).then_some(error)
     }
 
     fn check_settings_file(&mut self) {
@@ -424,6 +428,9 @@ impl State {
         if self.offers_settings() && keyboard.running == Running::Qmk && self.readable.is_none() {
             return Some("Checking keyboard settings".to_owned());
         }
+        if self.settings().is_none() {
+            return Some("Select an option under Settings".to_owned());
+        }
         self.settings_error()
             .map(|_| "Choose different settings".to_owned())
     }
@@ -462,16 +469,19 @@ impl State {
         if self.flash_blocker().is_some() || self.is_running() {
             return;
         }
-        let (Some(keyboard), Some(model), Some(firmware)) =
-            (self.keyboard(), self.model, self.firmware())
-        else {
+        let (Some(keyboard), Some(model), Some(firmware), Some(settings)) = (
+            self.keyboard(),
+            self.model,
+            self.firmware(),
+            self.settings(),
+        ) else {
             return;
         };
         self.start(Job::Flash(job::Flash {
             keyboard: keyboard.clone(),
             model,
             firmware: firmware.clone(),
-            settings: self.settings(),
+            settings,
             backs_up: self.backs_up,
             folder: self.folder.clone(),
         }));

@@ -117,6 +117,18 @@ fn detects_firmware_too_old_to_read() {
     }
 }
 
+/// The app retries after any failure other than old firmware, since the OS may not have been ready
+/// to open the device.
+#[test]
+fn reports_an_open_failure_as_a_usb_error() {
+    let world = running(&ch555_qmk(id(), 0x3000));
+    world.fail_opens(1);
+    let keyboard = connected::find(&mut world.clone()).unwrap();
+    let result = operation::check_backup(&mut world.clone(), &keyboard);
+    assert!(matches!(result, Err(Cause::Usb(_))), "{result:?}");
+    operation::check_backup(&mut world.clone(), &keyboard).unwrap();
+}
+
 #[test]
 fn keeps_the_via_layout_if_the_new_firmware_stores_it_the_same_way() {
     let file = back_up(&running(&via_image("2026-12-19", ARRANGEMENT)));

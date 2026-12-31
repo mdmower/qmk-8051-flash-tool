@@ -10,18 +10,23 @@ use flash_core::recording::{Log, RecordingHost};
 use flash_core::settings::DataFlash;
 use flash_core::{
     Cause, Connected, DriverProblem, Event, Firmware, KEYBOARDS, KeyboardState, UsbDevice,
-    operation,
+    connected, operation,
 };
 
 use crate::images::{
     ch555_chip, ch555_qmk, ch555_running, ch555_stock, keyboard, sh68f90a_firmware,
-    sh68f90a_running,
+    sh68f90a_running, sinowealth_bootloader,
 };
+use crate::sim::sh68f90a::Sh68f90a;
 use crate::sim::{Chip, Fault, World};
 
 fn k580_firmware() -> Firmware {
     let image = ch555_qmk(keyboard("k580").qmk_id, 0x3000);
     Firmware::parse(&image, Format::Binary).unwrap()
+}
+
+fn found(world: &World) -> Connected {
+    connected::find(&mut world.clone()).unwrap()
 }
 
 fn k580_in_bootloader() -> World {
@@ -85,6 +90,7 @@ fn flash_with_failures(world: &World, failures: usize) -> (usize, Result<(), fla
     };
     let result = operation::flash(
         &mut world.clone(),
+        &found(world),
         &k580_firmware(),
         &DataFlash::Keep,
         &mut report,
@@ -123,6 +129,7 @@ fn keeps_the_state_of_an_earlier_attempt() {
     };
     let result = operation::flash(
         &mut world.clone(),
+        &found(&world),
         &k580_firmware(),
         &DataFlash::Keep,
         &mut report,
@@ -155,6 +162,7 @@ fn does_not_retry_with_another_keyboard() {
     };
     let error = operation::flash(
         &mut world.clone(),
+        &found(&world),
         &k580_firmware(),
         &DataFlash::Keep,
         &mut report,
@@ -170,6 +178,7 @@ fn does_not_write_firmware_for_another_keyboard() {
     let world = sh68f90a_running(&sh68f90a_firmware(keyboard.qmk_id, 0x8000), keyboard.qmk_id);
     let result = operation::flash(
         &mut world.clone(),
+        &found(&world),
         &k580_firmware(),
         &DataFlash::Keep,
         &mut |_| {},
@@ -177,6 +186,152 @@ fn does_not_write_firmware_for_another_keyboard() {
     let error = result.unwrap_err();
     assert!(matches!(error.cause, Cause::WrongFirmware), "{error}");
     assert_eq!(world.take_requests(), []);
+}
+
+#[test]
+fn does_not_flash_a_keyboard_that_moved_to_another_port() {
+    let k668 = keyboard("k668");
+    let world = sh68f90a_running(&sh68f90a_firmware(k668.stock_id, 0x8000), k668.stock_id);
+    let keyboard = found(&world);
+    world.replug_into("1-2");
+    let qmk = sh68f90a_firmware(k668.qmk_id, 0x8000);
+    let firmware = Firmware::parse(&qmk, Format::Binary).unwrap();
+    let error = operation::flash(
+        &mut world.clone(),
+        &keyboard,
+        &firmware,
+        &DataFlash::Keep,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(error.cause, Cause::OtherPort), "{error}");
+    assert_eq!(error.keyboard, KeyboardState::Unchanged);
+    assert_eq!(world.take_requests(), []);
+}
+
+#[test]
+fn retries_with_the_same_wch_bootloader_at_another_port() {
+    let world = k580_in_bootloader();
+    let mut retries = 0;
+    let mut report = |event| match event {
+        Event::Erasing if retries == 0 => world.fail_at(10, Fault::During),
+        Event::Retrying { .. } => {
+            retries += 1;
+            world.clear_fault();
+            world.replug_into("1-2");
+        }
+        _ => {}
+    };
+    operation::flash(
+        &mut world.clone(),
+        &found(&world),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(world.usb_id(), Some(keyboard("k580").qmk_id));
+}
+
+#[test]
+fn does_not_retry_with_a_sinowealth_bootloader_at_another_port() {
+    let k668 = keyboard("k668");
+    let qmk = sh68f90a_firmware(k668.qmk_id, 0x8000);
+    let world = sh68f90a_running(&qmk, k668.qmk_id);
+    let mut retries = 0;
+    let mut report = |event| match event {
+        Event::Erasing => world.fail_at(3, Fault::During),
+        Event::Retrying { .. } => {
+            retries += 1;
+            world.clear_fault();
+            world.replug_into("1-2");
+            world.take_requests();
+        }
+        _ => {}
+    };
+    let firmware = Firmware::parse(&qmk, Format::Binary).unwrap();
+    let error = operation::flash(
+        &mut world.clone(),
+        &found(&world),
+        &firmware,
+        &DataFlash::Keep,
+        &mut report,
+    )
+    .unwrap_err();
+    assert!(matches!(error.cause, Cause::OtherPort), "{error}");
+    assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
+    assert_eq!(retries, 1);
+    assert_eq!(world.take_requests(), []);
+}
+
+/// A keyboard with erased flash can only boot into its bootloader, so a device running firmware on
+/// the same port must be a different keyboard.
+#[test]
+fn does_not_retry_with_a_keyboard_running_firmware() {
+    let k668 = keyboard("k668");
+    let qmk = sh68f90a_firmware(k668.qmk_id, 0x8000);
+    let world = sh68f90a_running(&qmk, k668.qmk_id);
+    let stock = sh68f90a_firmware(k668.stock_id, 0x8000);
+    let other = Sh68f90a::new(&stock, k668.stock_id, &sinowealth_bootloader());
+    let before = other.flash.clone();
+    let mut other = Some(other);
+    let mut report = |event| match event {
+        Event::Erasing => world.fail_at(3, Fault::During),
+        Event::Retrying { .. } => {
+            world.clear_fault();
+            world.add("1-1", Chip::Sh68f90a(other.take().unwrap()));
+        }
+        _ => {}
+    };
+    let firmware = Firmware::parse(&qmk, Format::Binary).unwrap();
+    let error = operation::flash(
+        &mut world.clone(),
+        &found(&world),
+        &firmware,
+        &DataFlash::Keep,
+        &mut report,
+    )
+    .unwrap_err();
+    assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
+    assert!(other.is_none());
+    assert!(world.flash_of(1) == before);
+}
+
+#[test]
+fn does_not_retry_with_another_wch_bootloader() {
+    for port in ["1-1", "1-2"] {
+        let world = k580_in_bootloader();
+        let mut other = ch555_chip(true);
+        other.uid[0] ^= 1;
+        // Power-up enters the bootloader with the rest of code flash still populated, so an
+        // unintended erase would alter it.
+        other.flash[..2].fill(0);
+        let before = other.flash.clone();
+        let mut other = Some(other);
+        let mut report = |event| match event {
+            Event::Erasing => world.fail_at(10, Fault::During),
+            Event::Retrying { .. } => {
+                world.clear_fault();
+                world.add(port, Chip::Ch555(other.take().unwrap()));
+            }
+            _ => {}
+        };
+        let error = operation::flash(
+            &mut world.clone(),
+            &found(&world),
+            &k580_firmware(),
+            &DataFlash::Keep,
+            &mut report,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error.cause, Cause::OtherKeyboard),
+            "{port}: {error}"
+        );
+        assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
+        assert!(world.flash_of(1) == before);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -198,7 +353,14 @@ fn records_every_request() {
     let buffer = Buffer::default();
     let mut host = world.clone();
     let mut host = RecordingHost::new(&mut host, Log::new(buffer.clone()));
-    operation::flash(&mut host, &k580_firmware(), &DataFlash::Keep, &mut |_| {}).unwrap();
+    operation::flash(
+        &mut host,
+        &found(&world),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut |_| {},
+    )
+    .unwrap();
 
     let log = String::from_utf8(buffer.0.borrow().clone()).unwrap();
     // The log also contains the final read, which fails because the keyboard restarted.

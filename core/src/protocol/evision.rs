@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use super::{Event, hex, wch};
+use super::{Event, Target, hex, wch};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{HidChannel, HidDevice, Host, UsbDevice, UsbId, find_only, wait_at_port};
 use crate::image::ch555::Image;
@@ -43,10 +43,13 @@ pub fn install(
     image: &Image,
     data_flash: &DataFlash,
     firmware_id: UsbId,
+    target: &mut Target,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let ids = [CH555_STOCK_ID, BOOTLOADER_ID, wch::BOOTLOADER_ID];
-    let mut device = find_only(host, &ids).map_err(|cause| cause.with(KeyboardState::Unchanged))?;
+    let mut device = find_only(host, &ids)
+        .and_then(|device| target.accept(&device).map(|()| device))
+        .map_err(|cause| cause.with(KeyboardState::Unchanged))?;
     let replaces_evision = device.id != wch::BOOTLOADER_ID;
     if device.id == CH555_STOCK_ID {
         device = start_bootloader(host, &device, report)?;
@@ -55,7 +58,7 @@ pub fn install(
         flash_stepping_stone(host, &device, report)
             .map_err(|cause| cause.with(KeyboardState::NeedsFlash))?;
     }
-    wch::flash(host, image, data_flash, firmware_id, report).map_err(|mut error| {
+    wch::flash(host, image, data_flash, firmware_id, target, report).map_err(|mut error| {
         if replaces_evision && error.keyboard == KeyboardState::Unchanged {
             error.keyboard = KeyboardState::NeedsFlash;
         }
@@ -78,9 +81,18 @@ fn start_bootloader(
     request[..3].copy_from_slice(&[0x04, 0xEE, 0xEE]);
     let sent = hid.write(&request);
     drop(hid);
-    sent.map_err(Cause::Usb)
-        .and_then(|()| wait_at_port(host, &device.port, BOOTLOADER_ID, BOOTLOADER_TIMEOUT))
-        .map_err(|cause| cause.with(KeyboardState::NeedsFlash))
+    // The write can fail even if the firmware received the request.
+    wait_at_port(host, &device.port, BOOTLOADER_ID, BOOTLOADER_TIMEOUT).map_err(|timeout| {
+        let cause = sent.err().map_or(timeout, Cause::Usb);
+        // Stock firmware restarts after erasing the boot marker, so if it is still connected after
+        // the timeout, the marker is still intact.
+        let keyboard = if host.devices().contains(device) {
+            KeyboardState::Unchanged
+        } else {
+            KeyboardState::NeedsFlash
+        };
+        cause.with(keyboard)
+    })
 }
 
 fn flash_stepping_stone(

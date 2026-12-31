@@ -65,6 +65,15 @@ impl Connected {
             keyboards,
         })
     }
+
+    /// Returns the keyboard model if the firmware identifies it. Only QMK does; every stock
+    /// firmware and bootloader USB ID is shared with other keyboards, including unsupported ones.
+    pub fn model(&self) -> Option<&'static Keyboard> {
+        match (self.running, self.keyboards.as_slice()) {
+            (Running::Qmk, [model]) => Some(model),
+            _ => None,
+        }
+    }
 }
 
 fn identify(id: UsbId) -> Option<(Running, Mcu)> {

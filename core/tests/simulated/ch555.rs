@@ -6,7 +6,7 @@ use flash_core::image::ch555::{
     BACKUP_SIZE, CODE_SIZE, DATA_FLASH_SIZE, FLASH_SIZE, Image, check_stock_backup,
 };
 use flash_core::keyboard::CH555_STOCK_ID;
-use flash_core::protocol::{evision, stock, wch};
+use flash_core::protocol::{Target, evision, stock, wch};
 use flash_core::settings::DataFlash;
 use flash_core::{Cause, Error, Event, KeyboardState, UsbId};
 use sha2::{Digest, Sha256};
@@ -16,7 +16,7 @@ use crate::images::{
     filler, keyboard, put_ch555_slot,
 };
 use crate::sim::ch555::{RawRead, crc_register, is_mismatch_at};
-use crate::sim::{Chip, Request, World};
+use crate::sim::{Chip, Fault, Request, World};
 use crate::{on_replug, pull_the_cable_at_every_request};
 
 const IMAGE_LEN: usize = 0x0B05;
@@ -61,6 +61,7 @@ fn install(world: &World) -> Result<(), Error> {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut on_replug(world),
     )
 }
@@ -71,6 +72,7 @@ fn update(world: &World) -> Result<(), Error> {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut on_replug(world),
     )
 }
@@ -132,6 +134,7 @@ fn flashes_without_a_replug_through_the_checker() {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut no_replug,
     )
     .unwrap();
@@ -143,6 +146,7 @@ fn flashes_without_a_replug_through_the_checker() {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut no_replug,
     )
     .unwrap();
@@ -170,6 +174,7 @@ fn falls_back_to_a_replug_after_an_error_from_the_checker() {
             &image(),
             &DataFlash::Keep,
             qmk_id(),
+            &mut Target::default(),
             &mut |event| match event {
                 // The checker writes the first page after this.
                 Event::Checking if reason.starts_with("the first page") => {
@@ -204,6 +209,7 @@ fn asks_to_release_held_keys_after_the_checker() {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut |event| {
             no_replug(event.clone());
             if event == Event::ReleaseKeys {
@@ -236,6 +242,7 @@ fn needs_a_replug_if_the_image_uses_the_checker_space() {
         &image,
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut |event| match event {
             Event::Replug => events.schedule_replug(0, "1-1"),
             Event::Detail(detail) => details.push(detail),
@@ -286,6 +293,7 @@ fn moves_the_newest_settings_to_the_first_slot() {
             &image,
             &DataFlash::Keep,
             qmk_id(),
+            &mut Target::default(),
             &mut |event| {
                 moved |= matches!(&event, Event::Detail(detail) if detail.starts_with("Moved"));
                 no_replug(event);
@@ -396,6 +404,7 @@ fn checks_the_data_flash_length_before_erasing() {
         &image(),
         &DataFlash::Write(vec![0; DATA_FLASH_SIZE - 1]),
         qmk_id(),
+        &mut Target::default(),
         &mut no_replug,
     )
     .unwrap_err();
@@ -456,6 +465,7 @@ fn restores_stock_firmware() {
             &backup,
             &DataFlash::Keep,
             CH555_STOCK_ID,
+            &mut Target::default(),
             &mut on_replug(&world),
         )
         .unwrap();
@@ -474,6 +484,7 @@ fn accepts_a_replug_at_another_port() {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut |event| {
             if event == Event::Replug {
                 events.schedule_replug(0, "2-4");
@@ -500,6 +511,7 @@ fn does_not_write_to_another_keyboard_after_the_replug() {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut |event| {
             if event == Event::Replug {
                 let index = events.add("1-9", Chip::Ch555(other.take().unwrap()));
@@ -521,6 +533,7 @@ fn reports_a_missing_replug() {
         &image(),
         &DataFlash::Keep,
         qmk_id(),
+        &mut Target::default(),
         &mut |_| {},
     )
     .unwrap_err();
@@ -575,6 +588,18 @@ fn does_not_start_a_stepping_stone_with_a_wrong_checksum() {
     assert_runs_qmk(&world);
 }
 
+#[test]
+fn reports_stock_firmware_that_did_not_start_the_evision_bootloader() {
+    let world = stock_world(true);
+    let before = world.flash();
+    world.fail_at(0, Fault::Stall);
+    let error = install(&world).unwrap_err();
+    assert!(matches!(error.cause, Cause::Usb(_)), "{error}");
+    assert_eq!(error.keyboard, KeyboardState::Unchanged);
+    assert!(world.flash() == before);
+    assert_eq!(world.usb_id(), Some(CH555_STOCK_ID));
+}
+
 fn evision_commands(requests: &[Request]) -> Vec<u8> {
     requests
         .iter()
@@ -609,6 +634,7 @@ fn update_with(world: &World, data_flash: &DataFlash) -> Result<(), Error> {
         &image(),
         data_flash,
         qmk_id(),
+        &mut Target::default(),
         &mut on_replug(world),
     )
 }
@@ -645,6 +671,7 @@ fn writes_and_verifies_data_flash() {
                 &image(),
                 data_flash,
                 qmk_id(),
+                &mut Target::default(),
                 &mut no_replug,
             )
             .unwrap();
@@ -685,6 +712,7 @@ fn does_not_check_data_flash_with_firmware_that_cannot_read_it() {
         &image(),
         &DataFlash::Write(data_flash()),
         qmk_id(),
+        &mut Target::default(),
         &mut |event| {
             if let Event::Detail(detail) = event {
                 details.push(detail);

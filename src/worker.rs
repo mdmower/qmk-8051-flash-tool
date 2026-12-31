@@ -18,6 +18,10 @@ use crate::job::{self, Cancel, Job, Monitor, Stage, Stop};
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Limits how long a keymap without raw HID blocks the thread.
 const READ_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Number of attempts for a failing settings check, spaced about 2.5 seconds apart. Windows can
+/// take several seconds to make a newly connected device usable, and on Linux newly installed udev
+/// rules take a moment to apply after the install command finishes.
+const READ_CHECK_ATTEMPTS: usize = 4;
 
 pub enum Command {
     Run(Job),
@@ -152,11 +156,22 @@ fn work(
     let mut host = new_host(None);
     let mut host = RecordingHost::new(host.as_mut(), log.clone());
     let mut keyboards = None;
+    // The keyboard being checked and the remaining attempt count. The loop keeps polling for
+    // keyboards between attempts; if the set of connected keyboards changes, this check is canceled
+    // and the window requests a fresh one.
+    let mut check: Option<(Connected, usize)> = None;
     loop {
         let found = connected::list(&mut host);
         if keyboards.as_ref() != Some(&found) {
             keyboards = Some(found.clone());
+            check = None;
             reporter.send(Message::Keyboards(found));
+        }
+        if let Some((keyboard, attempts_left)) = check.take() {
+            match check_readable(new_host, &log, &keyboard) {
+                Readable::No(_) if attempts_left > 1 => check = Some((keyboard, attempts_left - 1)),
+                readable => reporter.send(Message::Readable(keyboard, readable)),
+            }
         }
         match commands.recv_timeout(POLL_INTERVAL) {
             Ok(Command::Run(job)) => {
@@ -164,19 +179,27 @@ fn work(
                 reporter.send(Message::Finished(result));
                 keyboards = None;
             }
-            Ok(Command::CheckReadable(keyboard)) => {
-                let mut host = new_host(Some(READ_CHECK_TIMEOUT));
-                let mut host = RecordingHost::new(host.as_mut(), log.clone());
-                let readable = match operation::check_backup(&mut host, &keyboard) {
-                    Ok(()) => Readable::Yes,
-                    Err(Cause::OldFirmware) => Readable::OldFirmware,
-                    Err(cause) => Readable::No(cause.to_string()),
-                };
-                reporter.send(Message::Readable(keyboard, readable));
-            }
+            Ok(Command::CheckReadable(keyboard)) => check = Some((keyboard, READ_CHECK_ATTEMPTS)),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+    }
+}
+
+fn check_readable(
+    new_host: &dyn Fn(Option<Duration>) -> Box<dyn Host>,
+    log: &Log,
+    keyboard: &Connected,
+) -> Readable {
+    let mut host = new_host(Some(READ_CHECK_TIMEOUT));
+    let mut host = RecordingHost::new(host.as_mut(), log.clone());
+    match operation::check_backup(&mut host, keyboard) {
+        Ok(()) => Readable::Yes,
+        Err(Cause::OldFirmware) => Readable::OldFirmware,
+        Err(cause) => Readable::No(match cause.help() {
+            Some(help) => format!("{cause}. {help}"),
+            None => cause.to_string(),
+        }),
     }
 }
 

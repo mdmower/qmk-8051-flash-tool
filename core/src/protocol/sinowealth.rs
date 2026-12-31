@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::{Event, FIRMWARE_TIMEOUT, hex};
+use super::{Event, FIRMWARE_TIMEOUT, Target, hex};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{HidChannel, HidDevice, Host, UsbDevice, UsbId, find_only, wait_at_port};
 use crate::image::sh68f90a::{BOOTLOADER_PROLOGUE, FIRMWARE_SIZE, FLASH_SIZE, Image, MARKER};
@@ -106,10 +106,11 @@ pub fn flash(
     host: &mut dyn Host,
     image: &Image,
     firmware_id: UsbId,
+    target: &mut Target,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let mut keyboard = KeyboardState::Unchanged;
-    write_image(host, image, report, &mut keyboard)
+    write_image(host, image, target, report, &mut keyboard)
         .and_then(|port| {
             report(Event::StartingFirmware);
             wait_at_port(host, &port, firmware_id, FIRMWARE_TIMEOUT)
@@ -123,10 +124,12 @@ pub fn flash(
 fn write_image(
     host: &mut dyn Host,
     image: &Image,
+    target: &mut Target,
     report: &mut dyn FnMut(Event),
     keyboard: &mut KeyboardState,
 ) -> Result<String, Cause> {
     let mut device = find(host)?;
+    target.accept(&device)?;
     if device.id != BOOTLOADER_ID {
         device = start_bootloader(host, &device, report)?;
     }

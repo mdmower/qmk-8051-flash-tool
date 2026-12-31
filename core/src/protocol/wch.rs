@@ -5,7 +5,7 @@
 use std::io;
 use std::time::Duration;
 
-use super::{Event, FIRMWARE_TIMEOUT, hex};
+use super::{Event, FIRMWARE_TIMEOUT, Target, hex};
 use crate::error::{Cause, Error, KeyboardState};
 use crate::host::{BulkDevice, Host, POLL_INTERVAL, UsbDevice, UsbId, find_only, wait_at_port};
 use crate::image::LJMP;
@@ -84,6 +84,7 @@ pub fn flash(
     image: &Image,
     data_flash: &DataFlash,
     firmware_id: UsbId,
+    target: &mut Target,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     let mut keyboard = KeyboardState::Unchanged;
@@ -93,17 +94,25 @@ pub fn flash(
         let cause = Cause::UnexpectedReply(format!("{} bytes of data flash to write", data.len()));
         return Err(cause.with(keyboard));
     }
-    let written = write_image(host, image, data_flash, firmware_id, report, &mut keyboard)
-        .and_then(|written| {
-            if let Some(port) = &written.port {
-                report(Event::StartingFirmware);
-                // The bootloader must disconnect before the firmware can appear.
-                host.sleep(Duration::from_millis(500));
-                wait_at_port(host, port, firmware_id, FIRMWARE_TIMEOUT)?;
-            }
-            Ok(written)
-        })
-        .map_err(|cause| cause.with(keyboard))?;
+    let written = write_image(
+        host,
+        image,
+        data_flash,
+        firmware_id,
+        target,
+        report,
+        &mut keyboard,
+    )
+    .and_then(|written| {
+        if let Some(port) = &written.port {
+            report(Event::StartingFirmware);
+            // The bootloader must disconnect before the firmware can appear.
+            host.sleep(Duration::from_millis(500));
+            wait_at_port(host, port, firmware_id, FIRMWARE_TIMEOUT)?;
+        }
+        Ok(written)
+    })
+    .map_err(|cause| cause.with(keyboard))?;
     if let Some(expected) = written.unverified_data_flash {
         // Only QMK supports the flash-read command.
         let is_qmk = KEYBOARDS
@@ -133,12 +142,16 @@ fn write_image(
     image: &Image,
     data_flash: &DataFlash,
     firmware_id: UsbId,
+    target: &mut Target,
     report: &mut dyn FnMut(Event),
     keyboard: &mut KeyboardState,
 ) -> Result<Written, Cause> {
     let device = find_only(host, &[BOOTLOADER_ID])?;
+    target.accept(&device)?;
     let mut port = device.port.clone();
     let (mut session, info) = Session::start(host, &device, report)?;
+    check_uid(&mut session, info.uid, target)?;
+    target.port = Some(port.clone());
     let mut reads_flash = info.reads_flash;
     if !reads_flash && info.from_power_up {
         return Err(cannot_verify());
@@ -151,7 +164,7 @@ fn write_image(
                 if write_sealed(&mut session, &flash, image.data().len(), report)? {
                     let unverified_data_flash = session.write_data_flash(data_flash, false)?;
                     let checked =
-                        run_checker(host, session, port, info.uid, firmware_id, report, keyboard)?;
+                        run_checker(host, session, port, firmware_id, target, report, keyboard)?;
                     let Checked::Bootloader(bootloader) = checked else {
                         return Ok(Written {
                             port: None,
@@ -182,11 +195,8 @@ fn write_image(
         port = device.port.clone();
         let (new_session, new_info) = Session::start(host, &device, report)?;
         session = new_session;
-        // The first reply in a session sometimes returns the wrong UID, so re-read on a mismatch to
-        // double-check.
-        if new_info.uid != info.uid && session.read_config()?.uid != info.uid {
-            return Err(Cause::OtherKeyboard);
-        }
+        check_uid(&mut session, new_info.uid, target)?;
+        target.port = Some(port.clone());
         if !new_info.reads_flash {
             return Err(cannot_verify());
         }
@@ -341,8 +351,8 @@ fn run_checker(
     host: &mut dyn Host,
     mut session: Session,
     mut port: String,
-    uid: Uid,
     firmware_id: UsbId,
+    target: &mut Target,
     report: &mut dyn FnMut(Event),
     keyboard: &mut KeyboardState,
 ) -> Result<Checked, Cause> {
@@ -378,9 +388,8 @@ fn run_checker(
         port = device.port.clone();
         let (new_session, info) = Session::start(host, &device, report)?;
         session = new_session;
-        if info.uid != uid && session.read_config()?.uid != uid {
-            return Err(Cause::OtherKeyboard);
-        }
+        check_uid(&mut session, info.uid, target)?;
+        target.port = Some(port.clone());
         if info.reads_flash {
             return Ok(Checked::Bootloader(Bootloader {
                 session,
@@ -470,6 +479,20 @@ fn wait_for_checker(host: &mut dyn Host, port: &str, firmware_id: UsbId) -> Opti
             return devices.into_iter().next();
         }
         host.sleep(POLL_INTERVAL);
+    }
+}
+
+/// Records the chip UID from the first WCH bootloader session and fails if a later session reports
+/// a different one. Because the first reply in a session sometimes contains the wrong UID, a
+/// mismatch is double-checked with a second read.
+fn check_uid(session: &mut Session, uid: Uid, target: &mut Target) -> Result<(), Cause> {
+    match target.uid {
+        None => {
+            target.uid = Some(uid);
+            Ok(())
+        }
+        Some(expected) if uid == expected || session.read_config()?.uid == expected => Ok(()),
+        Some(_) => Err(Cause::OtherKeyboard),
     }
 }
 

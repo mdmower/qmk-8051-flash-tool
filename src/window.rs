@@ -249,7 +249,7 @@ impl Window {
                 .state
                 .model()
                 .map_or("Select your keyboard", |model| model.name);
-            let is_known = keyboard.keyboards.len() == 1;
+            let is_known = keyboard.model().is_some();
             let blocker = self.state.back_up_blocker();
             let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
@@ -375,10 +375,11 @@ impl Window {
             let keep = "Keep current settings";
             let reset = "Reset to defaults";
             let text = match &current {
-                Settings::Backup => backup.to_owned(),
-                Settings::Keep => keep.to_owned(),
-                Settings::Reset => reset.to_owned(),
-                Settings::File(path) => {
+                None => "Select settings".to_owned(),
+                Some(Settings::Backup) => backup.to_owned(),
+                Some(Settings::Keep) => keep.to_owned(),
+                Some(Settings::Reset) => reset.to_owned(),
+                Some(Settings::File(path)) => {
                     let name = path.file_name().unwrap_or_default();
                     format!("Load {}", name.display())
                 }
@@ -395,7 +396,8 @@ impl Window {
                 .selected_text(text)
                 .show_ui(ui, |ui| {
                     let mut option = |ui: &mut Ui, text, settings: Settings| {
-                        if ui.selectable_label(current == settings, text).clicked() {
+                        let is_selected = current.as_ref() == Some(&settings);
+                        if ui.selectable_label(is_selected, text).clicked() {
                             self.state.select_settings(settings);
                         }
                     };
@@ -406,7 +408,7 @@ impl Window {
                         ui.add_enabled_ui(can_keep, |ui| option(ui, keep, Settings::Keep));
                     }
                     option(ui, reset, Settings::Reset);
-                    let is_file = matches!(current, Settings::File(_));
+                    let is_file = matches!(current, Some(Settings::File(_)));
                     opens_file = ui
                         .selectable_label(is_file, "Load from a file...")
                         .clicked();

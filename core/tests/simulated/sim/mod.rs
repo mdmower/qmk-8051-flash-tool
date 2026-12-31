@@ -178,6 +178,9 @@ struct State {
     requests: Vec<Request>,
     fault: Option<(usize, Fault)>,
     schedule: Vec<(Duration, Action)>,
+    /// Number of upcoming HID opens that will fail, simulating an OS that isn't ready for a newly
+    /// connected device.
+    open_failures: usize,
 }
 
 impl State {
@@ -285,6 +288,23 @@ impl World {
         state.boards[0].plug_in(now);
         let time = state.boards[0].detection_time;
         state.advance(time);
+    }
+
+    /// Unplugs the first keyboard (if plugged in) and plugs it into `port`.
+    pub fn replug_into(&self, port: &str) {
+        let mut state = self.0.borrow_mut();
+        let now = state.now;
+        let board = &mut state.boards[0];
+        board.unplug();
+        board.port = port.to_owned();
+        board.plug_in(now);
+        let time = board.detection_time;
+        state.advance(time);
+    }
+
+    /// Causes the next `count` HID opens to fail with a permission error.
+    pub fn fail_opens(&self, count: usize) {
+        self.0.borrow_mut().open_failures = count;
     }
 
     /// Unplugs the first keyboard after 5 seconds and plugs in `plug_in` at `port` 5 seconds later.
@@ -406,6 +426,12 @@ impl Host for World {
         device: &UsbDevice,
         _channel: HidChannel,
     ) -> io::Result<Box<dyn HidDevice>> {
+        let mut state = self.0.borrow_mut();
+        if state.open_failures > 0 {
+            state.open_failures -= 1;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        drop(state);
         Ok(Box::new(self.open(device)?))
     }
 

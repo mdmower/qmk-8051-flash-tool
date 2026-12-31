@@ -31,6 +31,8 @@ mod sim;
 struct FakeUi {
     world: World,
     declines: bool,
+    /// Moves the keyboard to this port while the prompt is open.
+    moves_to: Option<&'static str>,
     lines: Vec<String>,
     questions: Vec<String>,
     /// Cuts power at the given request number after each erase.
@@ -57,6 +59,9 @@ impl Ui for FakeUi {
 
     fn confirm(&mut self, question: &str) -> bool {
         self.questions.push(question.to_owned());
+        if let Some(port) = self.moves_to.take() {
+            self.world.replug_into(port);
+        }
         !self.declines
     }
 
@@ -194,6 +199,53 @@ fn first_install_saves_a_backup() {
     assert_eq!(setup.world.usb_id(), Some(id("k580")));
     assert_eq!(setup.ui.questions.len(), 1);
     assert!(setup.ui.questions[0].contains("K580RGB"));
+}
+
+#[test]
+fn asks_to_check_the_label_of_a_keyboard_running_stock_firmware() {
+    let stock = sh68f90a_firmware(keyboard("k668").stock_id, 0x8000);
+    let mut setup = Setup::new(sh68f90a_running(&stock, keyboard("k668").stock_id));
+    setup.ui.declines = true;
+    let options = setup.options(&k668_image("2026-12-19"));
+    setup.flash(&options).unwrap();
+    assert_eq!(setup.ui.questions.len(), 1);
+    assert!(setup.ui.questions[0].contains("Check its label"));
+}
+
+#[test]
+fn asks_before_installing_over_a_stock_backup_it_cannot_restore() {
+    let mut stock = sh68f90a_firmware(keyboard("k668").stock_id, 0x8000);
+    // Because the simulated bootloader is unknown, data in a reserved range makes the backup
+    // impossible to restore.
+    stock[0x10F0] = 0;
+    let mut setup = Setup::new(sh68f90a_running(&stock, keyboard("k668").stock_id));
+    setup.ui.declines = true;
+    let before = setup.world.flash();
+    let options = setup.options(&k668_image("2026-12-19"));
+    setup.flash(&options).unwrap();
+    assert!(setup.ui.output().contains("won't be able to restore"));
+    assert_eq!(setup.ui.questions.len(), 1);
+    assert_eq!(setup.saved("k668_stock_").len(), 1);
+    assert!(setup.world.flash() == before);
+}
+
+#[test]
+fn does_not_flash_a_keyboard_moved_during_the_question() {
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    setup.ui.moves_to = Some("1-2");
+    let options = FlashOptions {
+        no_backup: true,
+        ..setup.options(&k580_image())
+    };
+    let failure = setup.flash(&options).unwrap_err();
+    assert_eq!(failure.message, flash_core::Cause::OtherPort.to_string());
+    let help = failure.help.join("\n");
+    assert!(
+        help.starts_with("Nothing was written to the keyboard. To try again, run:"),
+        "{help}"
+    );
+    assert!(help.contains(" flash \""), "{help}");
+    assert_eq!(setup.world.flash(), ch555_stock());
 }
 
 #[test]

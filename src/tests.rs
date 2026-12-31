@@ -16,7 +16,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use flash_core::image::Format;
 use flash_core::protocol::wch;
-use flash_core::{Connected, DriverProblem, Event, Firmware, UsbDevice, UsbId, connected};
+use flash_core::{Cause, Connected, DriverProblem, Event, Firmware, UsbDevice, UsbId, connected};
 use tempfile::TempDir;
 
 use crate::job::{self, BackUp, Cancel, Flash, Job, Monitor, Settings, Stage, Stop};
@@ -44,6 +44,8 @@ struct FakeMonitor {
     /// Cancels the job when this stage starts.
     cancels_at: Option<Stage>,
     declines: bool,
+    /// Moves the keyboard to this port while the first prompt is open.
+    moves_to: Option<&'static str>,
     /// Simulates unplugging the keyboard at this request after each erase.
     fault: Option<usize>,
     stages: Vec<Stage>,
@@ -87,6 +89,9 @@ impl Monitor for FakeMonitor {
     fn confirm(&mut self, warnings: &[&str]) -> bool {
         self.warnings
             .extend(warnings.iter().map(|&warning| warning.to_owned()));
+        if let Some(port) = self.moves_to.take() {
+            self.world.replug_into(port);
+        }
         !self.declines
     }
 
@@ -239,23 +244,75 @@ fn warns_before_installing_without_a_backup() {
 }
 
 #[test]
-fn warns_if_a_stock_backup_could_be_from_another_model() {
+fn warns_before_restoring_a_stock_backup() {
     let stock = sh68f90a_firmware(keyboard("k668").stock_id, 0x8000);
-    for (world, target, backup, warns) in [
-        (k580_with_qmk(), "k580", ch555_stock(), true),
+    for (world, target, backup) in [
+        (k580_with_qmk(), "k580", ch555_stock()),
         (
             sh68f90a_running(&k668_image("2026-12-19"), id("k668")),
             "k668",
             stock,
-            false,
         ),
     ] {
         let mut setup = Setup::new(world);
         setup.monitor.declines = true;
+        let before = setup.world.flash();
         let job = setup.flash_job(target, &backup);
-        // The simulated K668 can't start its stock firmware, so only check the warning.
-        let _ = setup.flash(job);
-        assert_eq!(!setup.monitor.warnings.is_empty(), warns);
+        assert!(matches!(setup.flash(job), Err(Stop::Canceled)));
+        assert_eq!(setup.monitor.warnings.len(), 1);
+        assert!(setup.world.flash() == before);
+    }
+}
+
+#[test]
+fn does_not_flash_a_keyboard_moved_during_a_question() {
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    setup.monitor.moves_to = Some("1-2");
+    let job = Flash {
+        backs_up: false,
+        ..setup.flash_job("k580", &k580_image())
+    };
+    let Err(Stop::Failed(failure)) = setup.flash(job) else {
+        panic!("the flash did not fail");
+    };
+    assert_eq!(failure.message, Cause::OtherPort.to_string());
+    assert_eq!(
+        failure.help,
+        ["Nothing was written to the keyboard. To try again, click Install QMK."]
+    );
+    assert!(setup.world.flash() == ch555_stock());
+}
+
+/// Returns stock firmware that the app can't restore: the simulated bootloader is unknown, and the
+/// firmware has data in a reserved range.
+fn sh68f90a_stock_with_data_in_a_reserved_range() -> Vec<u8> {
+    let mut stock = sh68f90a_firmware(keyboard("k668").stock_id, 0x8000);
+    stock[0x10F0] = 0;
+    stock
+}
+
+#[test]
+fn asks_before_installing_over_a_stock_backup_it_cannot_restore() {
+    for declines in [true, false] {
+        let stock = sh68f90a_stock_with_data_in_a_reserved_range();
+        let world = sh68f90a_running(&stock, keyboard("k668").stock_id);
+        let image = k668_image("2026-12-19");
+        world.sh68f90a().firmware.push((image.clone(), id("k668")));
+        let mut setup = Setup::new(world);
+        setup.monitor.declines = declines;
+        let before = setup.world.flash();
+        let job = setup.flash_job("k668", &image);
+        let result = setup.flash(job);
+        assert_eq!(setup.monitor.warnings.len(), 1);
+        assert!(setup.monitor.warnings[0].contains("won't be able to restore"));
+        assert!(setup.saved_names()[0].starts_with("k668_stock_"));
+        if declines {
+            assert!(matches!(result, Err(Stop::Canceled)));
+            assert!(setup.world.flash() == before);
+        } else {
+            result.unwrap();
+            assert_eq!(setup.world.usb_id(), Some(id("k668")));
+        }
     }
 }
 
@@ -501,6 +558,17 @@ fn remembers_the_model_only_while_it_is_certain() {
 }
 
 #[test]
+fn asks_for_the_model_of_every_keyboard_running_stock_firmware() {
+    let mut state = disconnected_state();
+    for target in ["k668", "k761_pro"] {
+        connect(&mut state, keyboard(target).stock_id, "1-1");
+        assert_eq!(state.model(), None, "{target}");
+        connect(&mut state, id(target), "1-1");
+        assert_eq!(state.model(), Some(keyboard(target)));
+    }
+}
+
+#[test]
 fn blocks_closing_while_the_flash_is_in_use() {
     let mut state = disconnected_state();
     connect(&mut state, id("k668"), "1-1");
@@ -700,13 +768,19 @@ fn keeps_settings_by_default() {
     let mut window = TestWindow::new(move || k668_with_settings(&for_world));
     window.open("image.bin", &image);
     window.wait_until(|state| state.flash_blocker().is_none());
-    assert_eq!(window.harness.state().state.settings(), Settings::Keep);
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Keep)
+    );
 
     // A backup doesn't change the selection, unlike an update.
     window.select("Settings", "Reset to defaults");
     window.click("Back up");
     window.wait_for_result();
-    assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Reset)
+    );
     window.wait_until(State::can_keep_settings);
     window.select("Settings", "Keep current settings");
 
@@ -735,7 +809,10 @@ fn explains_why_settings_cannot_be_kept() {
     });
     window.open("image.bin", &k580_image());
     window.wait_until(|state| state.flash_blocker().is_none());
-    assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Reset)
+    );
     assert!(window.shows("too old for the app to read its settings"));
     assert!(!window.is_enabled("Back up"));
     window
@@ -754,8 +831,48 @@ fn explains_why_settings_cannot_be_kept() {
     window.open("image.bin", &k580_image());
     window.select("Keyboard", "Redragon K580RGB Vata");
     window.wait_until(|state| state.flash_blocker().is_none());
-    assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Reset)
+    );
     assert!(window.shows("can only be read while the keyboard is running QMK"));
+}
+
+#[test]
+fn checks_settings_again_after_an_open_failure() {
+    let mut window = TestWindow::new(|| {
+        let world = k580_with_settings();
+        world.fail_opens(2);
+        world
+    });
+    window.open("image.bin", &k580_image());
+    window.wait_until(|state| state.flash_blocker().is_none());
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Keep)
+    );
+}
+
+#[test]
+fn asks_for_settings_if_it_cannot_read_them() {
+    let mut window = TestWindow::new(|| {
+        let world = k580_with_settings();
+        world.fail_opens(usize::MAX);
+        world
+    });
+    window.open("image.bin", &k580_image());
+    window.wait_until(|state| {
+        state.flash_blocker().as_deref() == Some("Select an option under Settings")
+    });
+    assert_eq!(window.harness.state().state.settings(), None);
+    let state = &window.harness.state().state;
+    assert!(state.keep_blocker().unwrap().contains("permission denied"));
+    window.select("Settings", "Reset to defaults");
+    window.wait_until(|state| state.flash_blocker().is_none());
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Reset)
+    );
 }
 
 #[test]
@@ -775,7 +892,10 @@ fn flashes_a_backup_with_its_own_settings() {
         .join(Path::new(name).file_name().unwrap());
     window.open("backup.bin", &fs::read(path).unwrap());
     window.wait_until(|state| state.flash_blocker().is_none());
-    assert_eq!(window.harness.state().state.settings(), Settings::Backup);
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Backup)
+    );
     assert!(window.shows("Backup folder"));
     window
         .harness
@@ -932,9 +1052,15 @@ fn checks_settings_once_the_udev_rules_are_installed() {
     let mut window = TestWindow::new(move || k668_with_settings(&for_world));
     window.harness.state_mut().state.set_rules_missing(true);
     window.open("image.bin", &image);
-    assert_eq!(window.harness.state().state.settings(), Settings::Reset);
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Reset)
+    );
 
     window.harness.state_mut().state.set_rules_missing(false);
     window.wait_until(|state| state.flash_blocker().is_none());
-    assert_eq!(window.harness.state().state.settings(), Settings::Keep);
+    assert_eq!(
+        window.harness.state().state.settings(),
+        Some(Settings::Keep)
+    );
 }

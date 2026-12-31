@@ -5,7 +5,7 @@ use std::time::Duration;
 use flash_core::firmware::{self, Firmware};
 use flash_core::image::Format;
 use flash_core::image::sh68f90a::{FIRMWARE_SIZE, Image};
-use flash_core::protocol::sinowealth;
+use flash_core::protocol::{Target, sinowealth};
 use flash_core::settings::{self, SettingsError};
 use flash_core::{Cause, Error, KeyboardState, UsbId};
 
@@ -39,7 +39,13 @@ fn stock_world() -> World {
 }
 
 fn flash(world: &World) -> Result<(), Error> {
-    sinowealth::flash(&mut world.clone(), &image(), qmk_id(), &mut |_| {})
+    sinowealth::flash(
+        &mut world.clone(),
+        &image(),
+        qmk_id(),
+        &mut Target::default(),
+        &mut |_| {},
+    )
 }
 
 fn assert_runs_qmk(world: &World) {
@@ -98,7 +104,14 @@ fn flashes_and_restores() {
     assert_runs_qmk(&world);
 
     let stock = Image::parse(&backup.flash, Format::Binary).unwrap();
-    sinowealth::flash(&mut world.clone(), &stock, stock_id(), &mut |_| {}).unwrap();
+    sinowealth::flash(
+        &mut world.clone(),
+        &stock,
+        stock_id(),
+        &mut Target::default(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(world.sh68f90a().backup_form() == backup.flash);
     assert_eq!(world.usb_id(), Some(stock_id()));
 }

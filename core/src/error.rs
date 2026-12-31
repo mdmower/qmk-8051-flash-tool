@@ -37,6 +37,8 @@ pub enum Cause {
     /// ran.
     BootloaderReturned,
     OtherKeyboard,
+    /// A keyboard appeared on a different USB port than the one being flashed.
+    OtherPort,
     InBootloader,
     /// The CH555 keyboard's QMK firmware is too old to answer read requests.
     OldFirmware,
@@ -132,6 +134,7 @@ impl fmt::Display for Cause {
                 "The keyboard kept starting the bootloader instead of the firmware"
             ),
             Self::OtherKeyboard => write!(f, "A different keyboard was plugged in"),
+            Self::OtherPort => write!(f, "The keyboard was plugged into a different USB port"),
             Self::InBootloader => write!(f, "The keyboard is already in bootloader mode"),
             Self::OldFirmware => write!(
                 f,

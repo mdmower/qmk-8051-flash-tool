@@ -32,14 +32,14 @@ tempfile = "3.27.0"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 # eframe's "wayland" feature doesn't enable these winit features. "wayland-dlopen" avoids linking
 # directly to libwayland so the binary starts on systems without it. "wayland-csd-adwaita" draws
 # client-side title bars on Wayland desktops that don't provide them (like GNOME).
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu_no_default_features"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu_no_default_features"] }
 wgpu = { version = "30", default-features = false, features = ["dx12", "parking_lot", "std", "wgsl"] }
 
 [profile.release]

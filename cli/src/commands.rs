@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flash_core::files::NewFile;
-use flash_core::image::ch555;
+use flash_core::image::{Format, ch555};
 use flash_core::keyboard::any_of;
 use flash_core::settings::DataFlash;
 use flash_core::{
@@ -121,23 +121,44 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         notices = settings::notices(&firmware, &file);
     }
 
+    let mut backup_warning = None;
     if keyboard.running == Running::Stock && !options.no_backup {
         let file = NewFile::dated(&options.folder, &format!("{model}_stock"))?;
         let path = save_backup(host, file, ui)?;
-        if keyboard.mcu == Mcu::Ch555 {
-            ch555::check_stock_backup(&flash_core::files::read(&path)?)
-                .map_err(|error| Failure::file(&path, &error))?;
+        let backup = flash_core::files::read(&path)?;
+        match keyboard.mcu {
+            Mcu::Ch555 => {
+                ch555::check_stock_backup(&backup).map_err(|error| Failure::file(&path, &error))?;
+            }
+            // Restoring SH68F90A stock firmware runs the same validation as any other image, which
+            // can reject a backup from a keyboard with an unknown bootloader. Checking the backup
+            // now lets the user decide whether to continue before stock firmware is erased.
+            Mcu::Sh68f90a => {
+                if let Err(error) = Firmware::parse(&backup, Format::Binary) {
+                    backup_warning = Some(format!(
+                        "This tool won't be able to restore the stock firmware backup. {error}."
+                    ));
+                }
+            }
         }
     }
 
     ui.line(&describe(&options.file, &firmware));
-    for notice in notices {
+    for notice in backup_warning.as_deref().into_iter().chain(notices) {
         ui.line(notice);
     }
     if !options.yes && !ui.confirm(&question(&firmware, &keyboard)) {
         ui.line("Canceled");
         return Ok(());
     }
+    let retry = retry_command(options, settings_file.as_deref());
+    operation::check_unchanged(host, &keyboard).map_err(|cause| {
+        let mut failure = Failure::from(cause);
+        failure.help.push(format!(
+            "Nothing was written to the keyboard. To try again, run:\n  {retry}"
+        ));
+        failure
+    })?;
 
     if operation::needs_bootloader_key(&keyboard) {
         ui.ask_for_bootloader();
@@ -148,9 +169,8 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
     } else {
         settings::data_flash(&firmware)
     };
-    let retry = retry_command(options, settings_file.as_deref());
     screen::set_retry_command(retry.clone());
-    let result = operation::flash(host, &firmware, &data_flash, &mut |event| {
+    let result = operation::flash(host, &keyboard, &firmware, &data_flash, &mut |event| {
         ui.event(event);
     });
     ui.finish();
@@ -188,13 +208,13 @@ fn save_settings(
 }
 
 fn question(firmware: &Firmware, keyboard: &Connected) -> String {
-    match (firmware.keyboards(), keyboard.keyboards.as_slice()) {
-        ([for_keyboard], [_]) => format!("Flash the {}?", for_keyboard.name),
-        ([for_keyboard], _) => format!(
-            "Is the connected keyboard a {}? Check its label before continuing.",
-            for_keyboard.name
-        ),
-        _ => "Is this backup from the connected keyboard?".to_owned(),
+    let name = firmware.keyboards()[0].name;
+    if !firmware.is_qmk() {
+        "Is this backup from the connected keyboard?".to_owned()
+    } else if keyboard.model().is_some() {
+        format!("Flash the {name}?")
+    } else {
+        format!("Is the connected keyboard a {name}? Check its label before continuing.")
     }
 }
 
