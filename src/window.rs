@@ -360,7 +360,8 @@ impl Window {
                 } else if is_for_one_model {
                     ui.label(RichText::new(format!("This is {firmware}.")).weak());
                 } else {
-                    ui.label(RichText::new("This is a stock firmware backup.").weak());
+                    let text = format!("This is {}.", firmware.contents());
+                    ui.label(RichText::new(text).weak());
                 }
             }
         });

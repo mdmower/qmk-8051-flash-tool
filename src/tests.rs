@@ -48,6 +48,8 @@ struct FakeMonitor {
     moves_to: Option<&'static str>,
     /// Simulates unplugging the keyboard at this request after each erase.
     fault: Option<usize>,
+    /// If set, attaches this keyboard on port 1-2 when prompted to press Fn+Esc.
+    second_keyboard: Option<Chip>,
     stages: Vec<Stage>,
     started: Vec<Stage>,
     saved: Vec<PathBuf>,
@@ -98,6 +100,9 @@ impl Monitor for FakeMonitor {
     fn ask_for_bootloader(&mut self) {
         if self.cancels_at.is_none() {
             self.world.press_fn_esc();
+        }
+        if let Some(chip) = self.second_keyboard.take() {
+            self.world.add("1-2", chip);
         }
     }
 
@@ -260,6 +265,14 @@ fn warns_before_restoring_a_stock_backup() {
         let job = setup.flash_job(target, &backup);
         assert!(matches!(setup.flash(job), Err(Stop::Canceled)));
         assert_eq!(setup.monitor.warnings.len(), 1);
+        // The K668 image omits the bootloader, so it is classified as stock firmware rather than a
+        // backup.
+        let warning = &setup.monitor.warnings[0];
+        assert_eq!(
+            warning.contains("backup came from"),
+            target == "k580",
+            "{warning}"
+        );
         assert!(setup.world.flash() == before);
     }
 }
@@ -393,15 +406,35 @@ fn declining_a_settings_reset_writes_nothing() {
     assert!(setup.world.flash() == before);
 }
 
+/// When a keyboard has never saved settings, it still holds defaults; keeping them produces no
+/// notices, and a failed flash does not select the saved file because it contains no settings to
+/// load.
 #[test]
 fn updates_a_keyboard_that_never_saved_settings() {
     let image = k668_image("2026-12-19");
-    let mut setup = Setup::new(sh68f90a_running(&image, id("k668")));
-    let job = Flash {
-        settings: Settings::Keep,
-        ..setup.flash_job("k668", &image)
-    };
-    setup.flash(job).unwrap();
+    for fault in [None, Some(5)] {
+        let world = sh68f90a_running(&k668_image("2026-12-11"), id("k668"));
+        world
+            .sh68f90a()
+            .firmware
+            .push((image[..0xDE00].to_vec(), id("k668")));
+        let mut setup = Setup::new(world);
+        setup.monitor.fault = fault;
+        let job = Flash {
+            settings: Settings::Keep,
+            ..setup.flash_job("k668", &image)
+        };
+        let result = setup.flash(job);
+        assert_eq!(setup.monitor.warnings, Vec::<String>::new());
+        match result {
+            Ok(()) => assert_eq!(setup.world.usb_id(), Some(id("k668"))),
+            Err(Stop::Failed(failure)) => {
+                assert!(fault.is_some());
+                assert_eq!(failure.settings, None);
+            }
+            Err(Stop::Canceled) => panic!("canceled"),
+        }
+    }
 }
 
 #[test]
@@ -452,6 +485,20 @@ fn a_failed_flash_returns_the_settings_for_the_next_attempt() {
     };
     setup.flash(job).unwrap();
     assert!(setup.world.flash()[K668_STORE] == settings);
+}
+
+#[test]
+fn stops_if_another_keyboard_connects_during_fn_esc() {
+    let mut setup = Setup::new(k580_with_qmk());
+    setup.monitor.second_keyboard = Some(Chip::Ch555(ch555_chip(true)));
+    let before = setup.world.flash();
+    let job = setup.flash_job("k580", &k580_image());
+    let Err(Stop::Failed(failure)) = setup.flash(job) else {
+        panic!("flashed with two keyboards connected");
+    };
+    assert!(failure.message.starts_with("Multiple keyboards found"));
+    assert_eq!(failure.help, ["Nothing was written to the keyboard."]);
+    assert!(setup.world.flash() == before);
 }
 
 #[test]

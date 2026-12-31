@@ -7,8 +7,9 @@ use crate::connected::{Connected, Running};
 use crate::host::{UsbDevice, UsbId};
 use crate::keyboard::Mcu;
 
-const UDEV_HELP: &str = "Install the udev rules so you can access the keyboard: \
-    https://github.com/mdmower/qmk-8051#prerequisites";
+const UDEV_HELP: &str = "Install the udev rules with the install-udev-rules command.";
+const UDEV_ACCESS_HELP: &str = "Unplug the keyboard and plug it back in so the udev rules apply to \
+    it. If that doesn't help, install the rules again with the install-udev-rules command.";
 const DRIVER_HELP: &str = "Install the libusb-win32 driver with Zadig: \
     https://github.com/mdmower/qmk-8051/blob/mcs51/docs/wch_isp_bootloader.md";
 const RUNTIME_HELP: &str = "libusb0.dll needs the Microsoft Visual C++ Redistributable. \
@@ -74,7 +75,11 @@ impl Cause {
             Self::MissingUdevRules => Some(UDEV_HELP),
             Self::Driver(DriverProblem::NotInstalled) => Some(DRIVER_HELP),
             Self::Driver(DriverProblem::Emulated) => Some(ARM64_HELP),
-            Self::Usb(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(UDEV_HELP),
+            Self::Usb(error)
+                if cfg!(target_os = "linux") && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Some(UDEV_ACCESS_HELP)
+            }
             Self::Usb(error)
                 if error
                     .get_ref()
@@ -203,6 +208,9 @@ impl std::error::Error for MissingDll {}
 pub enum KeyboardState {
     /// Nothing was written. After a replug, the keyboard starts as it did before.
     Unchanged,
+    /// Nothing was written, but the keyboard was already in bootloader mode when the flash began.
+    /// If a prior failed flash left it there, replugging will keep it in the bootloader.
+    AlreadyInBootloader,
     /// Flash does not contain a complete firmware image. The keyboard stays in the bootloader (or
     /// enters it after a replug) until a flash completes.
     NeedsFlash,
@@ -235,6 +243,10 @@ impl Error {
             KeyboardState::Unchanged => "Nothing was written. If the keyboard isn't working, \
                 unplug it and plug it back in."
                 .to_owned(),
+            KeyboardState::AlreadyInBootloader => format!(
+                "Nothing was written. If the keyboard stays in bootloader mode after you unplug it \
+                 and plug it back in, it needs to be flashed. To try again, {retry}"
+            ),
             KeyboardState::NeedsFlash => {
                 format!("The keyboard won't work until it's flashed. To try again, {retry}")
             }

@@ -298,10 +298,16 @@ fn flash(
     }
     // Every stock firmware USB ID is shared with other keyboards, including unsupported ones.
     if !job.firmware.is_qmk() {
-        warnings.push(
-            "The app can't tell which keyboard model a stock firmware backup is for. Only \
-             continue if the backup came from this keyboard.",
-        );
+        warnings.push(match job.firmware.kind() {
+            Kind::Backup => {
+                "The app can't tell which keyboard model a stock firmware backup is for. Only \
+                 continue if the backup came from this keyboard."
+            }
+            Kind::Firmware => {
+                "The app can't tell which keyboard model this stock firmware is for. Only continue \
+                 if it is for this keyboard's model."
+            }
+        });
     }
     if !warnings.is_empty() {
         confirm(&warnings, monitor)?;
@@ -336,7 +342,7 @@ fn flash(
     let reset = |firmware: &Firmware| {
         settings::reset(firmware).map_err(|error| settings_failure(&job.settings, &error))
     };
-    let settings_file = match &job.settings {
+    let mut settings_file = match &job.settings {
         // Only QMK firmware has selectable settings.
         _ if !firmware.is_qmk() => None,
         Settings::Keep => {
@@ -353,17 +359,21 @@ fn flash(
     if let Some(path) = &settings_file {
         let file = files::read(path)?;
         match settings::merge(&firmware, &file) {
-            Ok(merged) => firmware = merged,
-            // The keyboard still has its default settings.
+            Ok(merged) => {
+                firmware = merged;
+                let notices = settings::notices(&firmware, &file);
+                if !notices.is_empty() {
+                    confirm(&notices, monitor)?;
+                    check_before_writing(host, job)?;
+                }
+            }
+            // The keyboard still has default settings, so the saved file has nothing to restore;
+            // reset them and clear settings_file so a retry after failure does the same.
             Err(SettingsError::NotSaved) if job.settings == Settings::Keep => {
                 firmware = reset(&firmware)?;
+                settings_file = None;
             }
             Err(error) => return Err(settings_failure(&job.settings, &error).into()),
-        }
-        let notices = settings::notices(&firmware, &file);
-        if !notices.is_empty() {
-            confirm(&notices, monitor)?;
-            check_before_writing(host, job)?;
         }
     }
     // Leave data flash untouched when keeping the current settings.
@@ -497,13 +507,25 @@ fn save(
     Ok(path)
 }
 
+/// Waits until the keyboard enters bootloader mode, failing if another keyboard is connected so the
+/// flash cannot target the wrong one.
 fn wait_for_bootloader(host: &mut dyn Host, cancel: &Cancel) -> Result<(), Stop> {
     const INTERVAL: Duration = Duration::from_millis(250);
-    while !connected::find(host).is_ok_and(|keyboard| keyboard.running.is_bootloader()) {
+    loop {
+        match connected::find(host) {
+            Ok(keyboard) if keyboard.running.is_bootloader() => return Ok(()),
+            Err(cause @ Cause::SeveralFound(_)) => {
+                let mut failure = Failure::from(cause);
+                failure
+                    .help
+                    .push("Nothing was written to the keyboard.".to_owned());
+                return Err(failure.into());
+            }
+            _ => {}
+        }
         cancel.check()?;
         host.sleep(INTERVAL);
     }
-    Ok(())
 }
 
 /// Fails requests to stock CH555 firmware once the job is canceled, since backing it up takes

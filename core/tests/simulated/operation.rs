@@ -138,6 +138,27 @@ fn keeps_the_state_of_an_earlier_attempt() {
     assert_eq!(retries, 2);
 }
 
+/// A keyboard already in bootloader mode may be there from an earlier failed flash, so replugging
+/// might not boot its firmware.
+#[test]
+fn reports_a_keyboard_that_was_already_in_the_bootloader() {
+    let world = k580_in_bootloader();
+    world.take_requests();
+    world.fail_at(0, Fault::Stall);
+    let error = operation::flash(
+        &mut world.clone(),
+        &found(&world),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error.keyboard, KeyboardState::AlreadyInBootloader);
+    let help = error.help("run it again.").join("\n");
+    assert!(help.contains("stays in bootloader mode"), "{help}");
+    assert!(help.contains("To try again, run it again."), "{help}");
+}
+
 #[test]
 fn does_not_retry_with_another_keyboard() {
     let id = keyboard("k580").qmk_id;

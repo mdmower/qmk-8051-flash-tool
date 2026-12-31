@@ -52,7 +52,9 @@ fn pull_the_cable_at_every_request(
                 Err(error) => error.keyboard,
             };
             match state {
-                KeyboardState::Unchanged => assert!(world.flash() == before, "{}", at()),
+                KeyboardState::Unchanged | KeyboardState::AlreadyInBootloader => {
+                    assert!(world.flash() == before, "{}", at());
+                }
                 KeyboardState::Written => expected(&world),
                 KeyboardState::NeedsFlash
                 | KeyboardState::FirstPageIncomplete

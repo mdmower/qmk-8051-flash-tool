@@ -100,6 +100,18 @@ impl Firmware {
         &self.image
     }
 
+    /// Returns a short description of the file, such as "a QMK firmware backup". Stock images
+    /// without a bootloader can come from a vendor updater instead of a keyboard dump, so they are
+    /// not called backups.
+    pub fn contents(&self) -> &'static str {
+        match (self.is_qmk(), self.kind()) {
+            (true, Kind::Firmware) => "QMK firmware",
+            (true, Kind::Backup) => "a QMK firmware backup",
+            (false, Kind::Firmware) => "stock firmware",
+            (false, Kind::Backup) => "a stock firmware backup",
+        }
+    }
+
     pub(crate) fn with_image(&self, image: Image) -> Self {
         Self {
             image,
@@ -111,12 +123,7 @@ impl Firmware {
 /// For example, "QMK firmware for the Redragon K580RGB Vata".
 impl fmt::Display for Firmware {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let what = match (self.is_qmk(), self.kind()) {
-            (true, Kind::Firmware) => "QMK firmware",
-            (true, Kind::Backup) => "a QMK firmware backup",
-            (false, _) => "a stock firmware backup",
-        };
-        write!(f, "{what} for the {}", any_of(&self.keyboards))
+        write!(f, "{} for the {}", self.contents(), any_of(&self.keyboards))
     }
 }
 

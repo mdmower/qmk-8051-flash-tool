@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flash_core::files::NewFile;
-use flash_core::image::{Format, ch555};
+use flash_core::image::{Format, Kind, ch555};
 use flash_core::keyboard::any_of;
 use flash_core::settings::DataFlash;
 use flash_core::shell;
@@ -121,16 +121,26 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         settings_file = Some(save_settings(host, model, options, ui)?);
     }
     let mut notices = Vec::new();
-    if let Some(path) = &settings_file {
-        let file = flash_core::files::read(path)?;
+    if let Some(path) = settings_file.clone() {
+        let file = flash_core::files::read(&path)?;
         let option = if options.keep_settings {
             "--keep-settings"
         } else {
             "--settings"
         };
-        firmware = settings::merge(&firmware, &file)
-            .map_err(|error| Failure::settings(path, &error, option))?;
-        notices = settings::notices(&firmware, &file);
+        match settings::merge(&firmware, &file) {
+            Ok(merged) => {
+                firmware = merged;
+                notices = settings::notices(&firmware, &file);
+            }
+            // The keyboard still has default settings, so the saved file has nothing to restore;
+            // reset them and clear settings_file so the retry command does the same.
+            Err(settings::SettingsError::NotSaved) if options.keep_settings => {
+                firmware = settings::reset(&firmware)?;
+                settings_file = None;
+            }
+            Err(error) => return Err(Failure::settings(&path, &error, option)),
+        }
     }
 
     let mut backup_warning = None;
@@ -167,17 +177,11 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
         return Err(Failure::canceled());
     }
     let retry = retry_command(options, settings_file.as_deref());
-    operation::check_unchanged(host, &keyboard).map_err(|cause| {
-        let mut failure = Failure::from(cause);
-        failure.help.push(format!(
-            "Nothing was written to the keyboard. To try again, run:\n  {retry}"
-        ));
-        failure
-    })?;
+    operation::check_unchanged(host, &keyboard).map_err(|cause| not_written(cause, &retry))?;
 
     if operation::needs_bootloader_key(&keyboard) {
         ui.ask_for_bootloader();
-        wait_for_bootloader(host);
+        wait_for_bootloader(host).map_err(|cause| not_written(cause, &retry))?;
         ui.bootloader_started();
     }
     let data_flash = if options.keep_settings {
@@ -229,8 +233,10 @@ fn save_settings(
 
 fn question(firmware: &Firmware, keyboard: &Connected) -> String {
     let name = firmware.keyboards()[0].name;
-    if !firmware.is_qmk() {
+    if !firmware.is_qmk() && firmware.kind() == Kind::Backup {
         "Is this backup from the connected keyboard?".to_owned()
+    } else if !firmware.is_qmk() {
+        "Is this stock firmware for the connected keyboard's model?".to_owned()
     } else if keyboard.model().is_some() {
         format!("Flash the {name}?")
     } else {
@@ -238,9 +244,26 @@ fn question(firmware: &Firmware, keyboard: &Connected) -> String {
     }
 }
 
-fn wait_for_bootloader(host: &mut dyn Host) {
+/// Creates a failure for a flash that stopped before writing anything, with `retry` as the command
+/// to try again.
+fn not_written(cause: Cause, retry: &str) -> Failure {
+    let mut failure = Failure::from(cause);
+    failure.help.push(format!(
+        "Nothing was written to the keyboard. To try again, run:\n  {retry}"
+    ));
+    failure
+}
+
+/// Waits until the keyboard enters bootloader mode, failing if another keyboard is connected so the
+/// flash cannot target the wrong one.
+fn wait_for_bootloader(host: &mut dyn Host) -> Result<(), Cause> {
     const INTERVAL: Duration = Duration::from_millis(250);
-    while !connected::find(host).is_ok_and(|keyboard| keyboard.running.is_bootloader()) {
+    loop {
+        match connected::find(host) {
+            Ok(keyboard) if keyboard.running.is_bootloader() => return Ok(()),
+            Err(cause @ Cause::SeveralFound(_)) => return Err(cause),
+            _ => {}
+        }
         host.sleep(INTERVAL);
     }
 }

@@ -109,13 +109,17 @@ pub fn flash(
 ) -> Result<(), Error> {
     let mut target = Target::at_port(&keyboard.device.port);
     let mut attempts_left = ATTEMPTS;
-    let mut state = KeyboardState::Unchanged;
+    let mut state = if keyboard.running.is_bootloader() {
+        KeyboardState::AlreadyInBootloader
+    } else {
+        KeyboardState::Unchanged
+    };
     loop {
         let mut error = match flash_once(host, firmware, data_flash, &mut target, report) {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        // A retry that fails before writing leaves the keyboard in the previous attempt's state.
+        // If an attempt fails before writing, keep the keyboard's prior state.
         if error.keyboard == KeyboardState::Unchanged {
             error.keyboard = state;
         }

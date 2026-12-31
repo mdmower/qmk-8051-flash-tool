@@ -37,6 +37,8 @@ struct FakeUi {
     questions: Vec<String>,
     /// Cuts power at the given request number after each erase.
     fault: Option<(usize, Fault)>,
+    /// If set, attaches this keyboard on port 1-2 when prompted to press Fn+Esc.
+    second_keyboard: Option<Chip>,
 }
 
 impl FakeUi {
@@ -67,6 +69,9 @@ impl Ui for FakeUi {
 
     fn ask_for_bootloader(&mut self) {
         self.world.press_fn_esc();
+        if let Some(chip) = self.second_keyboard.take() {
+            self.world.add("1-2", chip);
+        }
     }
 
     fn bootloader_started(&mut self) {}
@@ -358,6 +363,21 @@ fn stops_before_the_backup_if_the_wch_driver_is_missing() {
 }
 
 #[test]
+fn stops_if_another_keyboard_connects_during_fn_esc() {
+    let mut setup = Setup::new(ch555_running(&k580_image(), id("k580"), true));
+    setup.ui.second_keyboard = Some(Chip::Ch555(ch555_chip(true)));
+    let before = setup.world.flash();
+    let options = FlashOptions {
+        yes: true,
+        ..setup.options(&k580_image())
+    };
+    let failure = setup.flash(&options).unwrap_err();
+    assert!(failure.message.starts_with("Multiple keyboards found"));
+    assert!(failure.help[0].starts_with("Nothing was written to the keyboard. To try again, run:"));
+    assert!(setup.world.flash() == before);
+}
+
+#[test]
 fn refuses_firmware_for_another_keyboard() {
     let world = ch555_running(&k580_image(), id("k580"), false);
     let mut setup = Setup::new(world);
@@ -508,6 +528,41 @@ fn stops_if_the_firmware_cannot_load_the_settings() {
     assert!(setup.world.flash()[3..0xDE00] == image[3..0xDE00]);
 }
 
+/// When a keyboard has never saved settings, it still has defaults; keeping settings resets them
+/// with no notices and omits the saved file from the retry command.
+#[test]
+fn keeps_settings_that_were_never_saved() {
+    let image = k668_image("2026-12-19");
+    for fault in [None, Some((5, Fault::During))] {
+        let world = sh68f90a_running(&k668_image("2026-12-11"), id("k668"));
+        world
+            .sh68f90a()
+            .firmware
+            .push((image[..0xDE00].to_vec(), id("k668")));
+        let mut setup = Setup::new(world);
+        setup.ui.fault = fault;
+        let options = FlashOptions {
+            keep_settings: true,
+            yes: true,
+            ..setup.options(&image)
+        };
+        let result = setup.flash(&options);
+        let output = setup.ui.output();
+        assert!(
+            !output.contains("VIA") && !output.contains("lighting"),
+            "{output}"
+        );
+        match result {
+            Ok(()) => assert_eq!(setup.world.usb_id(), Some(id("k668"))),
+            Err(failure) => {
+                assert!(fault.is_some());
+                let help = failure.help.join("\n");
+                assert!(!help.contains("--settings"), "{help}");
+            }
+        }
+    }
+}
+
 #[test]
 fn says_when_the_firmware_resets_the_keyboard_data() {
     for (version_change, resets) in [(0, false), (1, true)] {
@@ -599,9 +654,14 @@ fn describes_files() {
         ("b.hex", hex),
         ("c.bin", ch555_stock()),
         ("d.zip", k580_release(&k580_image(), &k580_image())),
+        (
+            "e.bin",
+            sh68f90a_firmware(keyboard("k668").stock_id, 0x8000),
+        ),
     ] {
         commands::check(&setup.file(name, &data), &mut ui).unwrap();
     }
+    assert!(ui.lines[5].starts_with("e.bin is stock firmware for the Redragon K668"));
     assert!(ui.lines[0].starts_with("a.bin is QMK firmware for the Redragon K580RGB"));
     assert!(ui.lines[1].starts_with("b.hex is QMK firmware for the Redragon K668"));
     assert!(ui.lines[2].starts_with("c.bin is a stock firmware backup for the Redragon K551RGB-1"));
