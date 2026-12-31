@@ -13,6 +13,7 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -27,8 +28,13 @@ jobs:
             runner: windows-11-arm
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Update Rust
+        # bash stops on the first failing command; on Windows, the default pwsh shell only checks
+        # the last command's exit code.
+        shell: bash
         run: |
           rustup update stable --no-self-update
           rustup default stable

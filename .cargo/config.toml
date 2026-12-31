@@ -1,3 +1,5 @@
-# Link the C runtime statically so the executable runs without the Visual C++ Redistributable.
+# Statically link the C runtime so the executable runs without the Visual C++ Redistributable. Load
+# imported DLLs only from System32, excluding the executable's directory (0x800 is
+# LOAD_LIBRARY_SEARCH_SYSTEM32).
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
