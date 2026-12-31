@@ -7,6 +7,7 @@ use flash_core::files::NewFile;
 use flash_core::image::{Format, ch555};
 use flash_core::keyboard::any_of;
 use flash_core::settings::DataFlash;
+use flash_core::shell;
 use flash_core::{
     Cause, Connected, DriverProblem, Firmware, FirmwareFile, Host, Mcu, Running, connected,
     operation, settings,
@@ -54,6 +55,14 @@ fn describe(file: &Path, firmware: &Firmware) -> String {
 }
 
 pub fn back_up(host: &mut dyn Host, file: &Path, ui: &mut dyn Ui) -> Result<(), Failure> {
+    // Backups are raw binary, whereas `check` and `flash` interpret files with a HEX extension as
+    // Intel HEX.
+    if Format::from_file_name(&file.to_string_lossy()) == Format::IntelHex {
+        return Err(Failure::file(
+            file,
+            &"Backups are saved as binary data. Use a name ending in .bin instead",
+        ));
+    }
     let file = NewFile::new(file)?;
     save_backup(host, file, ui)?;
     Ok(())
@@ -226,13 +235,22 @@ fn wait_for_bootloader(host: &mut dyn Host) {
 }
 
 fn retry_command(options: &FlashOptions, settings: Option<&Path>) -> String {
-    let file = options.file.display();
-    let mut command = format!("{} flash \"{file}\"", env!("CARGO_PKG_NAME"));
+    let path = |path: &Path| quote(&path.to_string_lossy());
+    let mut command = format!("{} flash {}", env!("CARGO_PKG_NAME"), path(&options.file));
     if let Some(keymap) = &options.keymap {
-        command += &format!(" --keymap {keymap}");
+        command += &format!(" --keymap {}", quote(keymap));
     }
     if let Some(settings) = settings {
-        command += &format!(" --settings \"{}\"", settings.display());
+        command += &format!(" --settings {}", path(settings));
     }
     command
+}
+
+/// Quotes an argument for the platform's shell (PowerShell on Windows, POSIX shell on Linux).
+fn quote(arg: &str) -> String {
+    if cfg!(windows) {
+        shell::powershell(arg)
+    } else {
+        shell::posix(arg)
+    }
 }

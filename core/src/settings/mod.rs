@@ -227,8 +227,8 @@ pub fn notices(merged: &Firmware, file: &[u8]) -> Vec<&'static str> {
     }
     if via_resets_layout(merged, file) {
         notices.push(
-            "VIA will reset your key layout and macros because this firmware has a different build \
-             date. To keep them, export your layout in VIA first.",
+            "This firmware won't keep your VIA key layout and macros. To save them, export your \
+             layout in VIA first.",
         );
     }
     notices
@@ -242,9 +242,9 @@ pub fn resets_keyboard_data(merged: &Firmware) -> bool {
     Record::find(merged).is_some_and(|record| record.resets_keyboard_data(merged))
 }
 
-/// Reports whether VIA will reset the key layout and macros from `file` when `merged` (returned by
-/// `merge`) boots. VIA resets them whenever their saved build date differs from the firmware's own,
-/// while keeping all other settings.
+/// Reports whether `merged` (returned by `merge`) will lose the VIA key layout and macros from
+/// `file` on boot. VIA resets them whenever their saved build date differs from the firmware's own,
+/// while keeping all other settings. Non-VIA firmware does not keep them at all.
 pub fn via_resets_layout(merged: &Firmware, file: &[u8]) -> bool {
     if via_date(file).is_none() {
         return false;

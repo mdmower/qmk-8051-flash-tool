@@ -17,6 +17,7 @@ pub mod protocol;
 pub mod recording;
 pub mod release;
 pub mod settings;
+pub mod shell;
 
 pub use connected::{Connected, Running};
 pub use error::{Cause, DriverProblem, Error, KeyboardState, MissingDll};

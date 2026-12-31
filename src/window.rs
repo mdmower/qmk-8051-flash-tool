@@ -898,6 +898,10 @@ fn rules_notice(reason: String) -> Notice {
     Notice {
         title: "Couldn't install the udev rules",
         text: format!("{reason}\n\n{run}"),
-        command: Some(format!("sudo ./{} {}", program_name(), udev::COMMAND)),
+        command: Some(format!(
+            "sudo {} {}",
+            flash_core::shell::posix(&format!("./{}", program_name())),
+            udev::COMMAND
+        )),
     }
 }

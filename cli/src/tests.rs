@@ -244,8 +244,34 @@ fn does_not_flash_a_keyboard_moved_during_the_question() {
         help.starts_with("Nothing was written to the keyboard. To try again, run:"),
         "{help}"
     );
-    assert!(help.contains(" flash \""), "{help}");
+    assert!(help.contains(" flash '"), "{help}");
     assert_eq!(setup.world.flash(), ch555_stock());
+}
+
+/// Verifies that a POSIX shell parses the file name in the retry command back unchanged.
+#[cfg(unix)]
+#[test]
+fn quotes_the_file_in_the_retry_command() {
+    let mut setup = Setup::new(k580_with_stock_firmware());
+    setup.ui.moves_to = Some("1-2");
+    let options = FlashOptions {
+        file: setup.file("it's $HOME `id`.bin", &k580_image()),
+        no_backup: true,
+        ..setup.options(&k580_image())
+    };
+    let failure = setup.flash(&options).unwrap_err();
+    let help = failure.help.join("\n");
+    let command = help.lines().last().unwrap().trim();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("set -- {command}; printf '%s' \"$3\""))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        options.file.to_string_lossy(),
+        "{command}"
+    );
 }
 
 #[test]
@@ -357,7 +383,7 @@ fn keeps_sh68f90a_settings() {
         assert_eq!(setup.saved("k668_settings_").len(), 1);
         assert!(setup.world.flash()[store] == settings);
         assert!(setup.world.flash()[3..0xDE00] == image[3..0xDE00]);
-        assert_eq!(setup.ui.output().contains("VIA will reset"), resets);
+        assert_eq!(setup.ui.output().contains("VIA key layout"), resets);
     }
 }
 
@@ -531,6 +557,18 @@ fn backup_does_not_replace_a_file() {
     let new = setup.folder.path().join("new.bin");
     commands::back_up(&mut setup.world.clone(), &new, &mut ui).unwrap();
     assert_eq!(fs::read(&new).unwrap(), ch555_stock());
+}
+
+#[test]
+fn backup_refuses_a_hex_file_name() {
+    let setup = Setup::new(k580_with_stock_firmware());
+    let mut ui = FakeUi::new(&setup.world);
+    for name in ["backup.hex", "backup.IHX"] {
+        let file = setup.folder.path().join(name);
+        let failure = commands::back_up(&mut setup.world.clone(), &file, &mut ui).unwrap_err();
+        assert!(failure.message.contains(".bin"), "{}", failure.message);
+        assert!(!file.exists());
+    }
 }
 
 #[test]
