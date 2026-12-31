@@ -28,6 +28,19 @@ impl ReportDescriptor {
         let mut stack = Vec::new();
         let mut rest = descriptor;
         while let [prefix, tail @ ..] = rest {
+            const LONG_ITEM: u8 = 0xFE;
+            if *prefix == LONG_ITEM {
+                // A long item has a data-size byte and tag byte before its payload. No long item
+                // tags are defined by the HID spec, so skip it.
+                let Some(&[size, _tag]) = tail.first_chunk() else {
+                    break;
+                };
+                let Some(tail) = tail.get(2 + usize::from(size)..) else {
+                    break;
+                };
+                rest = tail;
+                continue;
+            }
             let len = match prefix & 3 {
                 3 => 4,
                 len => usize::from(len),
@@ -49,11 +62,12 @@ impl ReportDescriptor {
                 }
                 0x94 => globals.count = value,
                 0xA4 => stack.push(globals),
-                0xB4 => globals = stack.pop().unwrap_or_default(),
+                // An unmatched Pop is invalid; leave the global items unchanged.
+                0xB4 => globals = stack.pop().unwrap_or(globals),
                 0xB0 => {
-                    let added = globals.size * globals.count;
+                    let added = globals.size.saturating_mul(globals.count);
                     match bits.iter_mut().find(|(id, _)| *id == globals.report_id) {
-                        Some((_, bits)) => *bits += added,
+                        Some((_, bits)) => *bits = bits.saturating_add(added),
                         None => bits.push((globals.report_id, added)),
                     }
                 }
@@ -62,7 +76,7 @@ impl ReportDescriptor {
         }
         parsed.features = bits
             .into_iter()
-            .map(|(id, bits)| (id, bits.div_ceil(8) + usize::from(id != 0)))
+            .map(|(id, bits)| (id, bits.div_ceil(8).saturating_add(usize::from(id != 0))))
             .collect();
         parsed
     }
@@ -113,6 +127,38 @@ mod tests {
         assert!(has_channel(HidChannel::Sinowealth, 0, &descriptor));
         assert!(descriptor.has_feature_report(6, 2050));
         assert!(descriptor.has_report_ids());
+    }
+
+    #[test]
+    fn skips_long_items() {
+        // Contains a long item whose payload would parse as Report ID 7 and Report Count 9 if
+        // treated as short items.
+        let descriptor = ReportDescriptor::parse(&[
+            0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x05, 0x75, 0x08, 0x95, 0x05, 0xFE,
+            0x04, 0xF0, 0x85, 0x07, 0x95, 0x09, 0xB1, 0x02, 0xC0,
+        ]);
+        assert!(descriptor.has_feature_report(5, 6));
+    }
+
+    #[test]
+    fn keeps_global_items_after_an_unmatched_pop() {
+        let descriptor = ReportDescriptor::parse(&[
+            0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x05, 0x75, 0x08, 0x95, 0x05, 0xB4,
+            0xB1, 0x02, 0xC0,
+        ]);
+        assert!(descriptor.has_feature_report(5, 6));
+    }
+
+    #[test]
+    fn saturates_huge_reports() {
+        let huge = [0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x97, 0xFF, 0xFF, 0xFF, 0xFF];
+        let mut items = vec![0x85, 0x05];
+        for _ in 0..3 {
+            items.extend(huge);
+            items.extend([0xB1, 0x02]);
+        }
+        let descriptor = ReportDescriptor::parse(&items);
+        assert!(descriptor.has_feature_report(5, usize::MAX.div_ceil(8) + 1));
     }
 
     #[test]

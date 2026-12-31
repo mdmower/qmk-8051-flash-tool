@@ -13,9 +13,11 @@
 //! long enough for the bootloader to catch up. libusb-win32 avoids this because it does not send
 //! GET_STATUS when starting a device.
 
-use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, OsString, c_char, c_int, c_ulong, c_void};
 use std::io;
 use std::mem;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -25,6 +27,7 @@ use windows_sys::Win32::Foundation::{ERROR_MOD_NOT_FOUND, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 const OUT_ENDPOINT: c_int = 0x02;
 /// libusb0.dll returns this value negated when a transfer times out.
@@ -173,10 +176,14 @@ fn load() -> io::Result<Api> {
         let error = io::Error::last_os_error();
         let message = format!("could not load libusb0.dll from System32 ({error})");
         return Err(
-            if error.raw_os_error() == Some(ERROR_MOD_NOT_FOUND as i32) {
-                io::Error::new(io::ErrorKind::NotFound, MissingDll(message))
-            } else {
+            // Windows returns ERROR_MOD_NOT_FOUND whether libusb0.dll itself or one of its
+            // dependencies is missing.
+            if error.raw_os_error() != Some(ERROR_MOD_NOT_FOUND as i32) {
                 io::Error::other(message)
+            } else if is_in_system32("libusb0.dll") == Some(false) {
+                io::Error::new(io::ErrorKind::Unsupported, "libusb0.dll is not in System32")
+            } else {
+                io::Error::new(io::ErrorKind::NotFound, MissingDll(message))
             },
         );
     }
@@ -200,6 +207,19 @@ fn load() -> io::Result<Api> {
         init();
         Ok(api)
     }
+}
+
+/// Checks whether `name` exists as a file in System32, returning `None` if the System32 directory
+/// cannot be found.
+fn is_in_system32(name: &str) -> Option<bool> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: `buffer` is valid for writes up to the passed length.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&len| len > 0 && len < buffer.len())?;
+    let folder = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    Some(folder.join(name).is_file())
 }
 
 type Export = unsafe extern "system" fn() -> isize;

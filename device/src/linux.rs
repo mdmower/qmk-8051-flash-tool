@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flash_core::protocol::sinowealth;
 use flash_core::{BulkDevice, HidChannel, HidDevice, UsbDevice, UsbId};
@@ -76,6 +76,15 @@ fn no_channel() -> io::Error {
 /// on `device`.
 fn hid_nodes(device: &UsbDevice) -> io::Result<Vec<(u8, PathBuf, ReportDescriptor)>> {
     let directory = Path::new(SYSFS_DEVICES).join(&device.port);
+    // Verify the USB ID in case a different device was plugged into this port after `device` was
+    // listed.
+    let id = hex_file(&directory, "idVendor").zip(hex_file(&directory, "idProduct"));
+    if id != Some((device.id.vendor, device.id.product)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the keyboard was disconnected",
+        ));
+    }
     let mut nodes = Vec::new();
     for interface in subdirectories(&directory)? {
         let Some(number) = hex_file(&interface, "bInterfaceNumber") else {
@@ -85,7 +94,12 @@ fn hid_nodes(device: &UsbDevice) -> io::Result<Vec<(u8, PathBuf, ReportDescripto
             let Ok(descriptor) = fs::read(hid.join("report_descriptor")) else {
                 continue;
             };
-            for hidraw in subdirectories(&hid.join("hidraw"))? {
+            // A missing hidraw directory here is not fatal; another HID device on the keyboard may
+            // still have one.
+            let Ok(hidraws) = subdirectories(&hid.join("hidraw")) else {
+                continue;
+            };
+            for hidraw in hidraws {
                 let node = Path::new("/dev").join(hidraw.file_name().unwrap_or_default());
                 nodes.push((number as u8, node, ReportDescriptor::parse(&descriptor)));
             }
@@ -129,22 +143,32 @@ impl HidDevice for HidRaw {
     }
 
     fn read(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
-        let mut poll = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: `poll` points to one valid entry.
-        match unsafe { libc::poll(&mut poll, 1, timeout) } {
-            0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out waiting for a reply",
-                ));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut poll = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+            // SAFETY: `poll` points to one valid entry.
+            match unsafe { libc::poll(&mut poll, 1, timeout) } {
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for a reply",
+                    ));
+                }
+                result if result > 0 => break,
+                _ => {
+                    // Retry if `poll` was interrupted by a signal (for example, Ctrl+C in the CLI).
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
             }
-            result if result < 0 => return Err(io::Error::last_os_error()),
-            _ => {}
         }
         // hidraw only includes a report ID if the device uses report IDs.
         let mut report = vec![0; MAX_REPORT_LEN];

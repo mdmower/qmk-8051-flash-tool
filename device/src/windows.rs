@@ -413,7 +413,10 @@ impl Collection {
             let timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
             if WaitForSingleObject(event.as_raw_handle(), timeout) != WAIT_OBJECT_0 {
                 CancelIoEx(handle, &overlapped);
-                GetOverlappedResult(handle, &overlapped, &mut len, 1);
+                // The I/O may have completed before CancelIoEx took effect.
+                if GetOverlappedResult(handle, &overlapped, &mut len, 1) != 0 {
+                    return Ok(len as usize);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "timed out waiting for a reply",

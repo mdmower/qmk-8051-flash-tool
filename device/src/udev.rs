@@ -70,9 +70,11 @@ fn missing_from(folders: &[&Path]) -> Vec<&'static str> {
             if !name.to_string_lossy().ends_with(".rules") || !names.insert(name) {
                 continue;
             }
-            // A symlink to /dev/null in an earlier folder masks a same-named file in a later
-            // folder; reading it yields an empty string.
-            let contents = fs::read_to_string(entry.path()).unwrap_or_default();
+            // A symlink to /dev/null in an earlier folder masks a same-named file in a later one
+            // and reads as empty. Decode UTF-8 lossily so invalid bytes on one line do not hide
+            // valid rules on other lines.
+            let contents = fs::read(entry.path()).unwrap_or_default();
+            let contents = String::from_utf8_lossy(&contents);
             read.extend(rules(&contents).map(normalize));
         }
     }
@@ -277,6 +279,15 @@ mod tests {
             .map(|rule| format!("  {}", rule.replace(", ", ",   ")))
             .collect();
         fs::write(folders[0].join("99-local.rules"), contents.join("\n")).unwrap();
+        assert!(missing_in(&folders).is_empty());
+    }
+
+    #[test]
+    fn reads_files_with_invalid_utf8() {
+        let (_root, folders) = folders(1);
+        let mut contents = b"# \xFF\n".to_vec();
+        contents.extend(all_rules().join("\n").bytes());
+        fs::write(folders[0].join("99-local.rules"), contents).unwrap();
         assert!(missing_in(&folders).is_empty());
     }
 
