@@ -10,8 +10,34 @@ permissions:
   contents: read
 
 jobs:
+  licenses:
+    name: Third-party licenses
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-about
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+
+      - name: Collect the licenses
+        run: cargo about generate --workspace --locked --fail -c .github/licenses/about.toml -o THIRD-PARTY-LICENSES.txt .github/licenses/notices.hbs
+
+      - name: Upload the licenses
+        uses: actions/upload-artifact@v7
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
   build:
     name: ${{ matrix.target }}
+    needs: licenses
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -49,15 +75,25 @@ jobs:
       - name: List keyboards
         run: target/release/qmk-8051-flash-cli list
 
+      - name: Download the third-party licenses
+        uses: actions/download-artifact@v8
+        with:
+          name: third-party-licenses
+          path: dist
+
+      - name: Collect the files to upload
+        shell: bash
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          cp LICENSE dist/
+          cp "target/release/qmk-8051-flash-cli$EXE" "target/release/qmk-8051-flash-tool$EXE" dist/
+
       - name: Upload the executables
         uses: actions/upload-artifact@v7
         with:
           name: qmk-8051-flash-tool-${{ matrix.target }}
-          path: |
-            target/release/qmk-8051-flash-cli
-            target/release/qmk-8051-flash-cli.exe
-            target/release/qmk-8051-flash-tool
-            target/release/qmk-8051-flash-tool.exe
+          path: dist/
           if-no-files-found: error
 
       - name: Install screenshot tools
