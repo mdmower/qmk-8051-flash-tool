@@ -17,6 +17,7 @@ use crate::images::{
     ch555_chip, ch555_qmk, ch555_running, ch555_stock, keyboard, sh68f90a_firmware,
     sh68f90a_running, sinowealth_bootloader,
 };
+use crate::pull_the_cable_at_every_request;
 use crate::sim::sh68f90a::Sh68f90a;
 use crate::sim::{Chip, Fault, Request, World};
 
@@ -52,7 +53,6 @@ fn identifies_firmware_for_every_keyboard() {
     assert!(!stock.is_qmk());
 }
 
-/// Cuts power during each of the first `failures` attempts and returns the number of retries.
 #[test]
 fn driver_problems_block_only_keyboards_that_need_the_wch_bootloader() {
     let k580 = keyboard("k580");
@@ -77,6 +77,8 @@ fn driver_problems_block_only_keyboards_that_need_the_wch_bootloader() {
     }
 }
 
+/// Flashes `world` while cutting power during each of the first `failures` attempts, returning the
+/// retry count and final result.
 fn flash_with_failures(world: &World, failures: usize) -> (usize, Result<(), flash_core::Error>) {
     let mut retries = 0;
     let mut report = |event| match event {
@@ -110,6 +112,78 @@ fn retries_a_failed_flash_twice() {
     let (retries, result) = flash_with_failures(&k580_in_bootloader(), 3);
     assert_eq!(retries, 2);
     assert_eq!(result.unwrap_err().keyboard, KeyboardState::NeedsFlash);
+}
+
+/// Flashes `firmware` and repeats the configured cable disconnect at the same request during the
+/// first automatic retry.
+fn flash_pulling_the_cable_twice(
+    world: &World,
+    firmware: &Firmware,
+) -> Result<(), flash_core::Error> {
+    let fault = world.fault();
+    let mut retries = 0;
+    let mut report = |event| {
+        if let Event::Retrying { .. } = event {
+            retries += 1;
+            world.replug();
+            if let Some((index, fault)) = fault.filter(|_| retries == 1) {
+                world.fail_at(index, fault);
+            }
+        }
+    };
+    operation::flash(
+        &mut world.clone(),
+        &found(world),
+        firmware,
+        &DataFlash::Keep,
+        &mut report,
+    )
+}
+
+#[test]
+fn recovers_from_a_cable_pulled_in_two_attempts() {
+    let k580 = keyboard("k580").qmk_id;
+    let image = ch555_qmk(k580, 0x0B05);
+    let k580_firmware = Firmware::parse(&image, Format::Binary).unwrap();
+    let k580_world = || {
+        let world = ch555_running(&ch555_qmk(k580, 0x3000), k580, true);
+        world.ch555().firmware.push((image.clone(), k580));
+        world.press_fn_esc();
+        world
+    };
+    let k580_retry = |world: &World| {
+        if world.usb_id() == Some(k580) {
+            world.press_fn_esc();
+        }
+        flash_pulling_the_cable_twice(world, &k580_firmware)
+    };
+    let k580_runs = |world: &World| {
+        assert!(world.flash().starts_with(&image));
+        world.replug();
+        assert_eq!(world.usb_id(), Some(k580));
+    };
+    pull_the_cable_at_every_request(
+        &k580_world,
+        &|world| flash_pulling_the_cable_twice(world, &k580_firmware),
+        &k580_retry,
+        &k580_runs,
+    );
+
+    let k668 = keyboard("k668").qmk_id;
+    let qmk = sh68f90a_firmware(k668, 0x2000);
+    let k668_firmware = Firmware::parse(&qmk, Format::Binary).unwrap();
+    let k668_world = || {
+        let world = sh68f90a_running(&sh68f90a_firmware(k668, 0x8000), k668);
+        world.sh68f90a().firmware.push((qmk.clone(), k668));
+        world
+    };
+    let k668_flash = |world: &World| flash_pulling_the_cable_twice(world, &k668_firmware);
+    let k668_runs = |world: &World| {
+        assert!(world.sh68f90a().backup_form().starts_with(&qmk));
+        world.replug();
+        assert_eq!(world.usb_id(), Some(k668));
+    };
+    pull_the_cable_at_every_request(&k668_world, &k668_flash, &k668_flash, &k668_runs);
 }
 
 /// The second and third attempts fail before erasing, so the keyboard still needs the flash started

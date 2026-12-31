@@ -208,21 +208,58 @@ impl SettingsRecord {
     }
 }
 
+/// End address of the SH68F90A settings store.
+const STORE_END: usize = 0xEE00;
+
 pub fn put_settings_slot(firmware: &mut [u8], sectors: usize, slot: usize, sequence: u16) {
-    const STORE_END: usize = 0xEE00;
-    let len = sectors * 512;
+    let data = filler(sectors * 512 - 16, u32::from(sequence));
+    put_settings_slot_with(firmware, slot, sequence, &data);
+}
+
+/// Writes `data` into an SH68F90A settings slot (`data.len() + 16` must be a multiple of 512
+/// bytes).
+pub fn put_settings_slot_with(firmware: &mut [u8], slot: usize, sequence: u16, data: &[u8]) {
+    let len = data.len() + 16;
+    let sectors = len / 512;
+    assert_eq!(len % 512, 0);
     let address = STORE_END - (2 - slot) * len;
-    let data = filler(len - 16, u32::from(sequence));
     let mut header = [0; 16];
     header[..2].copy_from_slice(b"QE");
     header[2..4].copy_from_slice(&sequence.to_le_bytes());
-    header[4..6].copy_from_slice(&settings_sum(&data).to_le_bytes());
+    header[4..6].copy_from_slice(&settings_sum(data).to_le_bytes());
     header[7..9].copy_from_slice(&SETTINGS_LAYOUT.to_le_bytes());
     header[9] = sectors as u8;
     header[6] = 0xFF - header.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
     header[15] = 0xA5;
-    put(firmware, address, &data);
+    put(firmware, address, data);
     put(firmware, address + len - 16, &header);
+}
+
+/// Returns the settings that SH68F90A firmware would load when each slot spans `sectors` sectors:
+/// the slot with a valid header and the higher sequence number (compared modulo 2^16).
+pub fn sh68f90a_loaded_settings(firmware: &[u8], sectors: usize) -> Option<Vec<u8>> {
+    let len = sectors * 512;
+    let slot = |index: usize| {
+        let address = STORE_END - (2 - index) * len;
+        let (data, header) = firmware[address..address + len].split_at(len - 16);
+        let sum = header[..15]
+            .iter()
+            .fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+        let valid = header[..2] == *b"QE"
+            && header[15] == 0xA5
+            && sum == 0xFF
+            && header[7..9] == SETTINGS_LAYOUT.to_le_bytes()
+            && usize::from(header[9]) == sectors
+            && header[4..6] == settings_sum(data).to_le_bytes();
+        valid.then(|| (u16::from_le_bytes([header[2], header[3]]), data.to_vec()))
+    };
+    match (slot(0), slot(1)) {
+        (Some((first, data)), Some((second, _))) if (first.wrapping_sub(second) as i16) > 0 => {
+            Some(data)
+        }
+        (Some((_, data)), None) | (_, Some((_, data))) => Some(data),
+        (None, None) => None,
+    }
 }
 
 /// Writes a CH555 settings slot (data followed by a 64-byte header) at `address`, writing the

@@ -6,15 +6,18 @@ use flash_core::firmware::{self, Firmware};
 use flash_core::image::Format;
 use flash_core::image::sh68f90a::{FIRMWARE_SIZE, Image};
 use flash_core::protocol::{Target, sinowealth};
+use flash_core::settings::DataFlash;
 use flash_core::settings::{self, SettingsError};
 use flash_core::{Cause, Error, KeyboardState, UsbId};
+use flash_core::{connected, operation};
 
 use crate::images::{
-    keyboard, put_settings_slot, sh68f90a_firmware, sh68f90a_running, sinowealth_bootloader,
+    SettingsRecord, filler, keyboard, put_build_date, put_settings_slot, put_settings_slot_with,
+    sh68f90a_firmware, sh68f90a_loaded_settings, sh68f90a_running, sinowealth_bootloader,
 };
-use crate::pull_the_cable_at_every_request;
 use crate::sim::sh68f90a::Sh68f90a;
-use crate::sim::{Chip, World};
+use crate::sim::{Chip, Fault, World};
+use crate::{pull_the_cable_at_every_request, pull_the_cable_during_backups};
 
 fn stock_id() -> UsbId {
     keyboard("k668").stock_id
@@ -119,6 +122,64 @@ fn flashes_and_restores() {
 #[test]
 fn flash_recovers_from_a_pulled_cable() {
     pull_the_cable_at_every_request(&stock_world, &flash, &flash, &assert_runs_qmk);
+}
+
+#[test]
+fn backup_recovers_from_a_pulled_cable() {
+    pull_the_cable_during_backups(&stock_world, 1);
+}
+
+#[test]
+fn stock_restore_recovers_from_a_pulled_cable() {
+    let stock = stock_world().sh68f90a().backup_form();
+    let qmk_world = || {
+        let world = sh68f90a_running(&qmk(), qmk_id());
+        let firmware = stock[..FIRMWARE_SIZE].to_vec();
+        world.sh68f90a().firmware.push((firmware, stock_id()));
+        world
+    };
+    let restore = |world: &World| {
+        sinowealth::flash(
+            &mut world.clone(),
+            &Image::parse(&stock, Format::Binary).unwrap(),
+            stock_id(),
+            &mut Target::default(),
+            &mut |_| {},
+        )
+    };
+    let expected = |world: &World| {
+        assert!(world.sh68f90a().backup_form() == stock);
+        world.replug();
+        assert_eq!(world.usb_id(), Some(stock_id()));
+    };
+    pull_the_cable_at_every_request(&qmk_world, &restore, &restore, &expected);
+}
+
+/// Returns a simulated keyboard stuck in bootloader mode after a flash interrupted during erase.
+fn bootloader_world() -> World {
+    let world = stock_world();
+    world.fail_at(3, Fault::During);
+    flash(&world).unwrap_err();
+    world.clear_fault();
+    world.replug();
+    assert_eq!(world.usb_id(), Some(sinowealth::BOOTLOADER_ID));
+    world
+}
+
+#[test]
+fn flash_from_the_bootloader_recovers_from_a_pulled_cable() {
+    let firmware = Firmware::parse(&qmk(), Format::Binary).unwrap();
+    let flash = |world: &World| {
+        let keyboard = connected::find(&mut world.clone()).unwrap();
+        operation::flash(
+            &mut world.clone(),
+            &keyboard,
+            &firmware,
+            &DataFlash::Keep,
+            &mut |_| {},
+        )
+    };
+    pull_the_cable_at_every_request(&bootloader_world, &flash, &flash, &assert_runs_qmk);
 }
 
 #[test]
@@ -284,4 +345,84 @@ fn replaces_the_settings_in_a_backup() {
         panic!("not an SH68F90A image");
     };
     assert!(image.firmware() == qmk());
+}
+
+/// EEPROM offset of VIA's build date.
+const VIA_MAGIC: usize = 37;
+const ARRANGEMENT: u32 = 0xE121_2111;
+
+fn eeprom() -> Vec<u8> {
+    let mut eeprom = filler(2032, 5);
+    eeprom[VIA_MAGIC..VIA_MAGIC + 3].copy_from_slice(&[0x26, 0x12, 0x19]);
+    eeprom
+}
+
+/// Builds a `via` image with the given build `date` and VIA layout `arrangement`.
+fn via_image(date: &str, arrangement: u32) -> Vec<u8> {
+    let mut image = qmk();
+    let mut record = SettingsRecord::matching(&eeprom(), 0xDE00);
+    record.arrangement = arrangement;
+    record.via_magic = VIA_MAGIC as u16;
+    record.put(&mut image);
+    put_build_date(&mut image, date);
+    image
+}
+
+/// Produces a backup from a keyboard running a `via` image built on `date` with saved settings.
+fn via_backup(date: &str) -> Vec<u8> {
+    let mut firmware = via_image(date, ARRANGEMENT);
+    put_settings_slot_with(&mut firmware, 0, 1, &eeprom());
+    let world = sh68f90a_running(&firmware, qmk_id());
+    sinowealth::back_up(&mut world.clone(), &mut |_| {})
+        .unwrap()
+        .flash
+}
+
+#[test]
+fn keeps_the_via_layout_if_the_new_firmware_stores_it_the_same_way() {
+    let file = via_backup("2026-12-19");
+    let new = Firmware::parse(&via_image("2026-12-28", ARRANGEMENT), Format::Binary).unwrap();
+    let merged = settings::merge(&new, &file).unwrap();
+    let firmware::Image::Sh68f90a(image) = merged.image() else {
+        panic!("not an SH68F90A image");
+    };
+    let mut expected = eeprom();
+    expected[VIA_MAGIC + 2] = 0x28;
+    assert_eq!(
+        sh68f90a_loaded_settings(image.firmware(), 4),
+        Some(expected)
+    );
+    assert!(image.firmware()[..0xDE00] == via_image("2026-12-28", ARRANGEMENT)[..0xDE00]);
+    assert_eq!(settings::notices(&merged, &file), Vec::<&str>::new());
+
+    // A saved date that does not match the firmware that wrote the layout.
+    let mut file = via_backup("2026-12-19");
+    put_build_date(&mut file, "2026-12-20");
+    let merged = settings::merge(&new, &file).unwrap();
+    let firmware::Image::Sh68f90a(image) = merged.image() else {
+        panic!("not an SH68F90A image");
+    };
+    assert_eq!(
+        sh68f90a_loaded_settings(image.firmware(), 4),
+        Some(eeprom())
+    );
+    assert!(settings::via_resets_layout(&merged, &file));
+}
+
+#[test]
+fn resets_the_via_layout_if_the_new_firmware_stores_it_differently() {
+    let file = via_backup("2026-12-19");
+    let mut expected = eeprom();
+    expected[VIA_MAGIC..VIA_MAGIC + 3].fill(0xFF);
+    // Also test a build from the same day, whose layout VIA would otherwise keep.
+    for date in ["2026-12-28", "2026-12-19"] {
+        let new = Firmware::parse(&via_image(date, ARRANGEMENT ^ 1), Format::Binary).unwrap();
+        let merged = settings::merge(&new, &file).unwrap();
+        let firmware::Image::Sh68f90a(image) = merged.image() else {
+            panic!("not an SH68F90A image");
+        };
+        let loaded = sh68f90a_loaded_settings(image.firmware(), 4);
+        assert_eq!(loaded, Some(expected.clone()), "{date}");
+        assert!(settings::via_resets_layout(&merged, &file), "{date}");
+    }
 }

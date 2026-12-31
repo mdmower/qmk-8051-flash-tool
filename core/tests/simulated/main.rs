@@ -14,7 +14,7 @@ mod sim;
 
 use flash_core::image::ch555::PAGE;
 use flash_core::protocol::{evision, sinowealth, wch};
-use flash_core::{Error, Event, KeyboardState, UsbId};
+use flash_core::{Error, Event, Host, KeyboardState, UsbId};
 
 use sim::{Fault, World};
 
@@ -34,6 +34,18 @@ fn pull_the_cable_at_every_request(
     operation: &dyn Fn(&World) -> Result<(), Error>,
     retry: &dyn Fn(&World) -> Result<(), Error>,
     expected: &dyn Fn(&World),
+) {
+    pull_the_cable_at_some_requests(new_world, operation, retry, expected, 1);
+}
+
+/// Like `pull_the_cable_at_every_request`, but faults only the first eight requests, the last eight
+/// requests, and every `step`th request between them.
+fn pull_the_cable_at_some_requests(
+    new_world: &dyn Fn() -> World,
+    operation: &dyn Fn(&World) -> Result<(), Error>,
+    retry: &dyn Fn(&World) -> Result<(), Error>,
+    expected: &dyn Fn(&World),
+    step: usize,
 ) {
     let world = new_world();
     world.replug();
@@ -57,6 +69,9 @@ fn pull_the_cable_at_every_request(
 
     for fault in [Fault::Before, Fault::During, Fault::After] {
         for (index, request) in requests.iter().enumerate() {
+            if !(index < 8 || index + 8 >= requests.len() || index % step == 0) {
+                continue;
+            }
             let at = || format!("{fault:?} request {index}: {request:02X?}");
             let world = new_world();
             let before = world.flash();
@@ -110,4 +125,30 @@ fn pull_the_cable_at_every_request(
             expected(&world);
         }
     }
+}
+
+/// Samples cable disconnects during backup using the same pattern as
+/// `pull_the_cable_at_some_requests`, verifying that flash stays unchanged and the completed backup
+/// matches an uninterrupted run.
+fn pull_the_cable_during_backups(new_world: &dyn Fn() -> World, step: usize) {
+    let world = new_world();
+    let flash = world.flash();
+    world.replug();
+    let starts_as = world.usb_id();
+    let reference = flash_core::operation::back_up(&mut new_world(), &mut |_| {})
+        .unwrap()
+        .flash;
+    let back_up = |world: &World| {
+        let backup = flash_core::operation::back_up(&mut world.clone(), &mut |_| {})?;
+        assert!(backup.flash == reference);
+        // A keyboard that lost power after the reads will not have restarted and needs a replug.
+        assert_eq!(backup.restarted, !world.clone().devices().is_empty());
+        Ok(())
+    };
+    let expected = |world: &World| {
+        assert!(world.flash() == flash);
+        world.replug();
+        assert_eq!(world.usb_id(), starts_as);
+    };
+    pull_the_cable_at_some_requests(new_world, &back_up, &back_up, &expected, step);
 }

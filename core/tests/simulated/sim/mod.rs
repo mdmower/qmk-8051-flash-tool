@@ -11,6 +11,7 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
+use flash_core::protocol::wch;
 use flash_core::{BulkDevice, HidChannel, HidDevice, Host, UsbDevice, UsbId};
 
 use ch555::Ch555;
@@ -123,6 +124,21 @@ impl Chip {
             Self::Sh68f90a(chip) => &chip.flash,
         }
     }
+
+    /// Returns the HID channel exposed by the chip in its current mode, if any.
+    fn hid_channel(&self) -> Option<HidChannel> {
+        match self {
+            Self::Ch555(chip) => chip.hid_channel(),
+            Self::Sh68f90a(chip) => chip.hid_channel(),
+        }
+    }
+
+    fn has_bulk(&self) -> bool {
+        match self {
+            Self::Ch555(chip) => chip.usb_id() == Some(wch::BOOTLOADER_ID),
+            Self::Sh68f90a(_) => false,
+        }
+    }
 }
 
 /// When the keyboard loses power, relative to a request.
@@ -169,6 +185,7 @@ impl Board {
 enum Action {
     Unplug(usize),
     PlugIn { board: usize, port: String },
+    PressFnEsc(usize),
 }
 
 #[derive(Default)]
@@ -198,6 +215,13 @@ impl State {
                     self.boards[board].port = port;
                     self.boards[board].plug_in(at);
                 }
+                Action::PressFnEsc(board) => {
+                    let Chip::Ch555(chip) = &mut self.boards[board].chip else {
+                        panic!("keyboard {board} is not a CH555 keyboard");
+                    };
+                    chip.jump_to_wch_bootloader();
+                    self.boards[board].restart(at);
+                }
             }
         }
         self.now = end;
@@ -219,25 +243,28 @@ impl State {
         };
         self.requests.push(request.clone());
         let now = self.now;
-        let board = &mut self.boards[board];
+        let chip_board = &mut self.boards[board];
         match fault {
             Some(Fault::Before) => {
-                board.unplug();
+                chip_board.unplug();
                 return Err(io::ErrorKind::NotConnected.into());
             }
             Some(Fault::Stall) => return Err(io::ErrorKind::BrokenPipe.into()),
             _ => {}
         }
-        board.chip.set_power_failing(fault == Some(Fault::During));
-        let reply = board.chip.request(&request, now);
-        board.chip.set_power_failing(false);
+        chip_board
+            .chip
+            .set_power_failing(fault == Some(Fault::During));
+        let reply = chip_board.chip.request(&request, now);
+        chip_board.chip.set_power_failing(false);
         if fault.is_some() {
-            board.unplug();
+            chip_board.unplug();
             return Err(io::ErrorKind::NotConnected.into());
         }
         if reply.restarted {
-            board.restart(now);
+            chip_board.restart(now);
         }
+        let connection = chip_board.generation;
         let timed_out =
             matches!(&reply.data, Err(error) if error.kind() == io::ErrorKind::TimedOut);
         if timed_out || reply.delay > timeout {
@@ -245,6 +272,10 @@ impl State {
             return Err(io::ErrorKind::TimedOut.into());
         }
         self.advance(reply.delay);
+        // If the keyboard disconnected while the reply was pending, it never arrives.
+        if self.boards[board].generation != connection {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         reply.data
     }
 }
@@ -323,11 +354,23 @@ impl World {
             .push((now + Duration::from_secs(10), plug_in));
     }
 
+    /// Schedules an Fn+Esc press on `board` after `delay`.
+    pub fn schedule_fn_esc(&self, board: usize, delay: Duration) {
+        let mut state = self.0.borrow_mut();
+        let at = state.now + delay;
+        state.schedule.push((at, Action::PressFnEsc(board)));
+    }
+
     /// Cuts power at a given request, counted from this call.
     pub fn fail_at(&self, request: usize, fault: Fault) {
         let mut state = self.0.borrow_mut();
         state.requests.clear();
         state.fault = Some((request, fault));
+    }
+
+    /// Returns the active fault configured by `fail_at`, if any.
+    pub fn fault(&self) -> Option<(usize, Fault)> {
+        self.0.borrow().fault
     }
 
     pub fn clear_fault(&self) {
@@ -401,6 +444,13 @@ impl World {
     }
 }
 
+fn no_interface() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the keyboard does not have the expected interface",
+    )
+}
+
 fn is_visible(board: &Board, now: Duration) -> bool {
     board.plugged_in && board.visible_at <= now
 }
@@ -424,7 +474,7 @@ impl Host for World {
     fn open_hid(
         &mut self,
         device: &UsbDevice,
-        _channel: HidChannel,
+        channel: HidChannel,
     ) -> io::Result<Box<dyn HidDevice>> {
         let mut state = self.0.borrow_mut();
         if state.open_failures > 0 {
@@ -432,11 +482,19 @@ impl Host for World {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         drop(state);
-        Ok(Box::new(self.open(device)?))
+        let handle = self.open(device)?;
+        if self.0.borrow().boards[handle.board].chip.hid_channel() != Some(channel) {
+            return Err(no_interface());
+        }
+        Ok(Box::new(handle))
     }
 
     fn open_bulk(&mut self, device: &UsbDevice) -> io::Result<Box<dyn BulkDevice>> {
-        Ok(Box::new(self.open(device)?))
+        let handle = self.open(device)?;
+        if !self.0.borrow().boards[handle.board].chip.has_bulk() {
+            return Err(no_interface());
+        }
+        Ok(Box::new(handle))
     }
 
     fn now(&self) -> Duration {

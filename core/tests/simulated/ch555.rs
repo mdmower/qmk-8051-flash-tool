@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::io;
 use std::time::Duration;
 
 use flash_core::image::ch555::{
@@ -8,7 +9,7 @@ use flash_core::image::ch555::{
 use flash_core::keyboard::CH555_STOCK_ID;
 use flash_core::protocol::{Target, evision, stock, wch};
 use flash_core::settings::DataFlash;
-use flash_core::{Cause, Error, Event, KeyboardState, UsbId};
+use flash_core::{Cause, Error, Event, Host, KeyboardState, UsbId};
 use sha2::{Digest, Sha256};
 
 use crate::images::{
@@ -17,7 +18,10 @@ use crate::images::{
 };
 use crate::sim::ch555::{RawRead, crc_register, is_mismatch_at};
 use crate::sim::{Chip, Fault, Request, World};
-use crate::{on_replug, pull_the_cable_at_every_request};
+use crate::{
+    on_replug, pull_the_cable_at_every_request, pull_the_cable_at_some_requests,
+    pull_the_cable_during_backups,
+};
 
 const IMAGE_LEN: usize = 0x0B05;
 
@@ -466,6 +470,91 @@ fn update_recovers_from_a_pulled_cable() {
     }
 }
 
+/// Returns a simulated keyboard stuck in the Evision bootloader after stock firmware erased its
+/// boot marker.
+fn evision_bootloader_world(reads_after_jump: bool) -> World {
+    let world = stock_world(reads_after_jump);
+    world.fail_at(0, Fault::After);
+    install(&world).unwrap_err();
+    world.clear_fault();
+    world.replug();
+    assert_eq!(world.usb_id(), Some(evision::BOOTLOADER_ID));
+    world
+}
+
+#[test]
+fn install_from_the_evision_bootloader_recovers_from_a_pulled_cable() {
+    let retry = |world: &World| match world.usb_id() {
+        Some(id) if id == qmk_id() => Ok(()),
+        _ => install(world),
+    };
+    for reads_after_jump in [true, false] {
+        pull_the_cable_at_every_request(
+            &|| evision_bootloader_world(reads_after_jump),
+            &install,
+            &retry,
+            &assert_runs_qmk,
+        );
+    }
+}
+
+#[test]
+fn replug_after_the_checker_recovers_from_a_pulled_cable() {
+    let retry = |world: &World| {
+        if world.usb_id() == Some(qmk_id()) {
+            world.press_fn_esc();
+        }
+        update(world)
+    };
+    pull_the_cable_at_every_request(&replug_world, &update, &retry, &assert_runs_qmk);
+}
+
+#[test]
+fn backup_recovers_from_a_pulled_cable() {
+    pull_the_cable_during_backups(&|| stock_world(false), 97);
+    let running = || ch555_running(&ch555_qmk(qmk_id(), IMAGE_LEN), qmk_id(), false);
+    pull_the_cable_during_backups(&running, 97);
+}
+
+fn restore_stock(world: &World) -> Result<(), Error> {
+    wch::flash(
+        &mut world.clone(),
+        &Image::parse(&ch555_stock()).unwrap(),
+        &DataFlash::Erase,
+        CH555_STOCK_ID,
+        &mut Target::default(),
+        &mut on_replug(world),
+    )
+}
+
+#[test]
+fn stock_restore_recovers_from_a_pulled_cable() {
+    let retry = |world: &World| match world.usb_id() {
+        Some(id) if id == CH555_STOCK_ID => Ok(()),
+        Some(id) if id == qmk_id() => {
+            world.press_fn_esc();
+            restore_stock(world)
+        }
+        _ => restore_stock(world),
+    };
+    let expected = |world: &World| {
+        let mut stock = ch555_stock();
+        stock[CODE_SIZE..BACKUP_SIZE].fill(0);
+        assert!(world.flash() == stock);
+        world.replug();
+        assert_eq!(world.usb_id(), Some(CH555_STOCK_ID));
+    };
+    for reads_after_jump in [true, false] {
+        pull_the_cable_at_some_requests(
+            &|| bootloader_world(reads_after_jump),
+            &restore_stock,
+            &retry,
+            &expected,
+            97,
+        );
+    }
+}
+
 #[test]
 fn restores_stock_firmware() {
     for reads_after_jump in [true, false] {
@@ -553,6 +642,284 @@ fn reports_a_missing_replug() {
     world.replug();
     update(&world).unwrap();
     assert_runs_qmk(&world);
+}
+
+#[test]
+fn falls_back_to_a_replug_if_the_bootloader_rejects_the_image_for_the_checker() {
+    let world = bootloader_world(false);
+    world.ch555().rejected_programs = 1;
+    let events = world.clone();
+    let mut details = Vec::new();
+    let mut replugs = 0;
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut Target::default(),
+        &mut |event| match event {
+            Event::Replug => {
+                replugs += 1;
+                events.schedule_replug(0, "1-1");
+            }
+            Event::Detail(detail) => details.push(detail),
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert_eq!(replugs, 1);
+    let rejected = "The bootloader rejected the image for the checker";
+    assert!(
+        details.iter().any(|detail| detail == rejected),
+        "{details:?}"
+    );
+    assert_runs_qmk(&world);
+}
+
+#[test]
+fn reports_a_rejected_write() {
+    let world = bootloader_world(true);
+    world.ch555().rejected_programs = 1;
+    let error = update(&world).unwrap_err();
+    assert!(
+        matches!(error.cause, Cause::UnexpectedReply(ref text) if text.starts_with("command A5")),
+        "{error}"
+    );
+    assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
+    update(&world).unwrap();
+    assert_runs_qmk(&world);
+}
+
+#[test]
+fn does_not_write_to_another_keyboard_after_the_checker() {
+    let world = replug_world();
+    let events = world.clone();
+    let error = wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut Target::default(),
+        &mut |event| {
+            if event == Event::Checking {
+                events.ch555().uid[0] ^= 0xFF;
+                events.take_requests();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error.cause, Cause::OtherKeyboard), "{error}");
+    let erases = world
+        .take_requests()
+        .iter()
+        .filter(|request| matches!(request, Request::BulkWrite(packet) if packet[0] == 0xA4))
+        .count();
+    assert_eq!(erases, 0);
+}
+
+#[test]
+fn refuses_several_bootloaders_after_the_replug() {
+    let world = replug_world();
+    let mut other = ch555_chip(false);
+    other.uid[0] ^= 0xFF;
+    other.flash[..CODE_SIZE].fill(0);
+    let data = image().data().to_vec();
+    other.flash[..data.len()].copy_from_slice(&data);
+    other.firmware.push((data, qmk_id()));
+    let other_flash = other.flash.clone();
+    let other = world.add("1-9", Chip::Ch555(other));
+    let events = world.clone();
+    let error = wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut Target::default(),
+        &mut |event| {
+            if event == Event::Replug {
+                events.schedule_replug(0, "1-1");
+                // Have the second keyboard enter bootloader mode while the target keyboard
+                // reconnects.
+                events.schedule_fn_esc(other, Duration::from_secs(10));
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error.cause, Cause::SeveralFound(ref found) if found.len() == 2),
+        "{error}"
+    );
+    assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
+    assert!(world.flash_of(other) == other_flash);
+}
+
+#[test]
+fn reports_a_keyboard_running_firmware_after_the_replug() {
+    for port in ["1-1", "2-1"] {
+        let world = replug_world();
+        let other = world.add("1-9", Chip::Ch555(ch555_chip(true)));
+        let other_flash = world.flash_of(other);
+        let events = world.clone();
+        let error = wch::flash(
+            &mut world.clone(),
+            &image(),
+            &DataFlash::Keep,
+            qmk_id(),
+            &mut Target::default(),
+            &mut |event| {
+                if event == Event::Replug {
+                    events.schedule_replug(other, port);
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error.cause, Cause::DidNotAppear(id) if id == wch::BOOTLOADER_ID),
+            "{port}: {error}"
+        );
+        assert_eq!(error.keyboard, KeyboardState::NeedsFlash);
+        assert!(world.flash_of(other) == other_flash);
+    }
+}
+
+/// If the firmware does not enumerate after the checker finishes, the user is prompted to replug
+/// and may connect the keyboard to a different port.
+#[test]
+fn accepts_firmware_at_another_port_after_the_checker() {
+    let world = bootloader_world(false);
+    world.set_detection_time(Duration::from_secs(40));
+    let events = world.clone();
+    let mut replugs = 0;
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut Target::default(),
+        &mut |event| {
+            if event == Event::Replug {
+                replugs += 1;
+                events.set_detection_time(Duration::from_secs(1));
+                events.schedule_replug(0, "2-4");
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(replugs, 1);
+    assert_runs_qmk(&world);
+}
+
+/// Holding Esc at power-up makes QMK enter the WCH bootloader. Here Esc is held during the
+/// post-checker replug, so the bootloader comes up with no checker result and the tool resets the
+/// chip again.
+#[test]
+fn resets_again_if_esc_is_held_during_the_replug_after_the_checker() {
+    let world = bootloader_world(false);
+    world.set_detection_time(Duration::from_secs(40));
+    let events = world.clone();
+    let mut releases = 0;
+    wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut Target::default(),
+        &mut |event| match event {
+            Event::Replug => {
+                events.set_detection_time(Duration::from_secs(1));
+                events.ch555().esc_held = 1;
+                events.schedule_replug(0, "1-1");
+            }
+            Event::ReleaseKeys => releases += 1,
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert_eq!(releases, 1);
+    assert_runs_qmk(&world);
+}
+
+#[test]
+fn flashes_after_esc_is_held_at_plug_in() {
+    let old = ch555_qmk(qmk_id(), 0x2000);
+    let world = ch555_running(&old, qmk_id(), false);
+    world
+        .ch555()
+        .firmware
+        .push((image().data().to_vec(), qmk_id()));
+    world.ch555().esc_held = 1;
+    world.replug();
+    assert_eq!(world.usb_id(), Some(wch::BOOTLOADER_ID));
+    update(&world).unwrap();
+    assert_runs_qmk(&world);
+}
+
+/// Real hardware has been observed returning stale bytes instead of the UID in the first
+/// READ_CONFIG reply after entering the bootloader. The key derived from those bytes mismatches the
+/// bootloader's key, so flashing must abort before erasing.
+#[test]
+fn stops_before_erasing_if_the_first_reply_has_another_uid() {
+    let world = bootloader_world(true);
+    world.ch555().stale_uid = 1;
+    let before = world.flash();
+    let error = update(&world).unwrap_err();
+    assert!(
+        matches!(error.cause, Cause::UnexpectedReply(ref text) if text.starts_with("command A3")),
+        "{error}"
+    );
+    assert_eq!(error.keyboard, KeyboardState::Unchanged);
+    assert!(world.flash() == before);
+    update(&world).unwrap();
+    assert_runs_qmk(&world);
+}
+
+/// Once the checker writes the first page, it erases itself. Because the firmware image is already
+/// complete, it still boots if power is cut during that self-erase.
+#[test]
+fn starts_the_firmware_after_a_power_cut_while_the_checker_erases_itself() {
+    let world = bootloader_world(false);
+    world.ch555().power_fails_in_self_erase = true;
+    let events = world.clone();
+    let mut checking = false;
+    let error = wch::flash(
+        &mut world.clone(),
+        &image(),
+        &DataFlash::Keep,
+        qmk_id(),
+        &mut Target::default(),
+        &mut |event| {
+            if event == Event::Checking && !checking {
+                checking = true;
+                // The next request is END, which resets the chip to run the checker.
+                events.fail_at(0, Fault::During);
+            }
+        },
+    )
+    .unwrap_err();
+    world.clear_fault();
+    assert_eq!(error.keyboard, KeyboardState::Unconfirmed);
+    let checker = &world.flash()[0xEE80..CODE_SIZE];
+    assert!(checker.iter().any(|&byte| byte != 0));
+    world.replug();
+    assert_eq!(world.usb_id(), Some(qmk_id()));
+    world.press_fn_esc();
+    update(&world).unwrap();
+    assert_runs_qmk(&world);
+}
+
+/// A reply that was not ready before disconnect is never delivered.
+#[test]
+fn simulated_keyboard_drops_a_reply_after_an_unplug() {
+    let mut world = bootloader_world(true);
+    let device = world.devices().remove(0);
+    let mut bulk = world.open_bulk(&device).unwrap();
+    let timeout = Duration::from_secs(30);
+    bulk.write(&[0xA7, 2, 0, 0x1F, 0], timeout).unwrap();
+    bulk.read(timeout).unwrap();
+    world.schedule_replug(0, "1-1");
+    bulk.write(&[0xA4, 1, 0, 60], timeout).unwrap();
+    let error = bulk.read(timeout).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 }
 
 #[test]

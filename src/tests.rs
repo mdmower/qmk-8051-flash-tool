@@ -843,7 +843,8 @@ fn keeps_settings_by_default() {
     window.wait_until(|state| state.run().is_some_and(|run| run.question.is_some()));
     window.click("Continue");
     window.wait_for_result();
-    assert!(!window.shows("Canceled"));
+    let run = window.harness.state().state.run().unwrap();
+    assert!(matches!(run.result, Some(Ok(()))), "{:?}", run.result);
     assert!(window.shows("k668_settings_"));
 }
 
@@ -924,6 +925,25 @@ fn asks_for_settings_if_it_cannot_read_them() {
 
 #[test]
 fn flashes_a_backup_with_its_own_settings() {
+    let world = k580_with_settings();
+    let backup = flash_core::operation::back_up(&mut world.clone(), &mut |_| {})
+        .unwrap()
+        .flash;
+    // Settings written after the backup, which the flash should overwrite.
+    put_ch555_slot(&mut world.ch555().flash, 0xE7C0, &filler(2048, 7), Some(2));
+    world.ch555().flash[DATA_FLASH].copy_from_slice(&filler(0x400, 8));
+    let mut setup = Setup::new(world);
+    let job = Flash {
+        settings: Settings::Backup,
+        ..setup.flash_job("k580", &backup)
+    };
+    setup.flash(job).unwrap();
+    assert!(setup.world.flash()[..DATA_FLASH.end] == backup);
+    assert_eq!(setup.world.usb_id(), Some(id("k580")));
+}
+
+#[test]
+fn offers_the_settings_in_a_backup() {
     let mut window = TestWindow::new(k580_with_settings);
     window.wait_until(|state| state.back_up_blocker().is_none());
     window.click("Back up");

@@ -9,7 +9,7 @@ use std::time::Duration;
 use flash_core::image::ch555::{BACKUP_SIZE, CODE_SIZE, FLASH_SIZE, PAGE};
 use flash_core::keyboard::CH555_STOCK_ID;
 use flash_core::protocol::{evision, wch};
-use flash_core::{Cause, UsbId};
+use flash_core::{Cause, HidChannel, UsbId};
 
 use super::{Reply, Request, program};
 
@@ -26,6 +26,8 @@ const CRC_RESIDUE: u32 = 0xDEBB_20E3;
 const CHECKER_ERROR: u8 = 0xCE;
 const CHECKER_DONE: u8 = 0xCD;
 const STALE_REPLY: [u8; 16] = [0x90; 16];
+/// Leftover reply-buffer bytes observed in place of the UID on a real keyboard.
+const STALE_UID: [u8; 8] = [0xAB, 0xE1, 0x34, 0x5E, 0x9E, 0x4D, 0xFA, 0xBC];
 
 /// The checker's CRC-32 register (reflected, polynomial 0xEDB88320, initial value 0xFFFFFFFF, no
 /// final XOR).
@@ -65,6 +67,8 @@ pub struct Ch555 {
     /// report meant for another program (all programs with the interface open receive every
     /// report).
     pub foreign_reports: usize,
+    /// Count of upcoming PROGRAM packets that the WCH bootloader will reject.
+    pub rejected_programs: usize,
     /// Count of raw HID requests QMK will answer before it stops responding.
     pub raw_replies_left: Option<usize>,
     /// Flips a bit the next time this address is programmed.
@@ -74,9 +78,15 @@ pub struct Ch555 {
     /// Whether the WCH bootloader's routines match version 2.3.0, the only version the checker can
     /// call into.
     pub known_bootloader: bool,
-    /// Remaining times QMK will immediately re-enter the WCH bootloader on startup, simulating Esc
-    /// being held down.
+    /// Remaining times QMK will immediately re-enter the WCH bootloader on startup (reset or
+    /// power-up), simulating Esc being held down.
     pub esc_held: usize,
+    /// Count of upcoming WCH bootloader entries whose first READ_CONFIG reply returns stale bytes
+    /// in place of the UID.
+    pub stale_uid: usize,
+    /// If true, a power cut during the checker occurs during its self-erase (after writing the
+    /// first page) rather than while writing the first page.
+    pub power_fails_in_self_erase: bool,
     pub power_failing: bool,
     /// Bytes 6-21 of the READ_CONFIG reply in xRAM. The WCH bootloader only overwrites them in
     /// sessions where it can read flash, allowing the checker to leave its result there.
@@ -107,7 +117,7 @@ enum Mode {
         reply: Option<Vec<u8>>,
     },
     Evision(Evision),
-    Wch(Wch),
+    Wch(Box<Wch>),
     Qmk {
         id: UsbId,
         reply: Option<Vec<u8>>,
@@ -127,10 +137,13 @@ impl Ch555 {
             lost_replies: 0,
             foreign_reports: 0,
             raw_replies_left: None,
+            rejected_programs: 0,
             corrupt_address: None,
             fingerprint: [0x00, 0x11, 0x22, 0x33],
             known_bootloader: true,
             esc_held: 0,
+            stale_uid: 0,
+            power_fails_in_self_erase: false,
             power_failing: false,
             stale_reply: STALE_REPLY,
             foreign: None,
@@ -151,6 +164,15 @@ impl Ch555 {
         }
     }
 
+    /// Returns the HID channel exposed in the current mode, if any.
+    pub fn hid_channel(&self) -> Option<HidChannel> {
+        match self.mode {
+            Mode::Stock { .. } | Mode::Evision(_) => Some(HidChannel::Evision),
+            Mode::Qmk { .. } => Some(HidChannel::Raw),
+            Mode::Nothing | Mode::Wch(_) => None,
+        }
+    }
+
     /// The chip starts the WCH bootloader if the first two bytes of flash are 0.
     pub fn power_up(&mut self) {
         self.stale_reply = STALE_REPLY;
@@ -158,6 +180,7 @@ impl Ch555 {
             self.mode = Mode::Wch(Wch::new(true));
         } else {
             self.start_firmware();
+            self.check_esc();
         }
     }
 
@@ -179,6 +202,11 @@ impl Ch555 {
         } else {
             self.mode = Mode::Nothing;
         }
+        self.check_esc();
+    }
+
+    /// Simulates QMK entering the WCH bootloader at startup when Esc is held.
+    fn check_esc(&mut self) {
         if self.esc_held > 0 && matches!(self.mode, Mode::Qmk { .. }) {
             self.esc_held -= 1;
             self.mode = Mode::Wch(Wch::new(false));
@@ -198,6 +226,8 @@ impl Ch555 {
         } else {
             let page = self.flash[CHECKER_FIRST_PAGE..CHECKER_FIRST_PAGE + PAGE].to_vec();
             self.flash[..PAGE].fill(0);
+            let power_failing = self.power_failing;
+            self.power_failing &= !self.power_fails_in_self_erase;
             let mut matches = true;
             for part in [2..PAGE, 0..2] {
                 if !matches {
@@ -210,9 +240,14 @@ impl Ch555 {
                 }
                 matches = self.flash[part.clone()] == page[part];
             }
+            self.power_failing = power_failing;
             if matches {
                 self.stale_reply[0] = CHECKER_DONE;
-                self.flash[CHECKER_ADDRESS..CODE_SIZE].fill(0);
+                self.erase(CHECKER_ADDRESS, CODE_SIZE);
+                if self.power_failing {
+                    self.mode = Mode::Nothing;
+                    return;
+                }
                 self.start_firmware();
                 return;
             }
@@ -572,8 +607,8 @@ struct Wch {
 }
 
 impl Wch {
-    fn new(from_power_up: bool) -> Self {
-        Self {
+    fn new(from_power_up: bool) -> Box<Self> {
+        Box::new(Self {
             from_power_up,
             locked: true,
             write_enabled: false,
@@ -584,7 +619,7 @@ impl Wch {
             page: Vec::new(),
             reply: None,
             ready_at: Duration::ZERO,
-        }
+        })
     }
 }
 
@@ -657,6 +692,10 @@ impl Ch555 {
                 wch.page.clear();
                 status(0)
             }
+            0xA5 if self.rejected_programs > 0 => {
+                self.rejected_programs -= 1;
+                status(0xFE)
+            }
             0xA5 => {
                 assert!(!wch.locked, "write without an erase");
                 let (address, data) = wch_data(wch.key, payload);
@@ -702,6 +741,7 @@ impl Ch555 {
                 status(0xF5)
             }
             0xA7 => {
+                let is_first = !wch.write_enabled;
                 wch.write_enabled = true;
                 wch.uid_sum = self.uid.iter().fold(0, |sum, &byte| sum.wrapping_add(byte));
                 assert_eq!(payload, [0x1F, 0]);
@@ -715,7 +755,12 @@ impl Ch555 {
                 let config = &mut self.stale_reply[4];
                 *config = *config & !0x20 | u8::from(wch.from_power_up) << 5;
                 reply.extend(self.stale_reply);
-                reply.extend(self.uid);
+                if is_first && self.stale_uid > 0 {
+                    self.stale_uid -= 1;
+                    reply.extend(STALE_UID);
+                } else {
+                    reply.extend(self.uid);
+                }
                 reply
             }
             _ => panic!("command {command:02X}"),

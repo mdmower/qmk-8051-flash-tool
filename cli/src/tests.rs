@@ -18,7 +18,7 @@ use images::{
     k580_release, keyboard, put_ch555_slot, put_settings_slot, sh68f90a_firmware, sh68f90a_running,
 };
 use sim::ch555::RawRead;
-use sim::{Chip, Fault, World};
+use sim::{Chip, Fault, Request, World};
 
 #[allow(dead_code)]
 #[path = "../../core/tests/simulated/images.rs"]
@@ -39,6 +39,7 @@ struct FakeUi {
     fault: Option<(usize, Fault)>,
     /// If set, attaches this keyboard on port 1-2 when prompted to press Fn+Esc.
     second_keyboard: Option<Chip>,
+    retries: usize,
 }
 
 impl FakeUi {
@@ -85,6 +86,7 @@ impl Ui for FakeUi {
                 }
             }
             Event::Retrying { .. } => {
+                self.retries += 1;
                 self.world.clear_fault();
                 self.world.replug();
             }
@@ -469,6 +471,13 @@ fn writes_the_lighting_that_goes_with_the_settings() {
         };
         setup.flash(&options).unwrap();
         assert!(setup.world.flash()[DATA_FLASH] == **expected);
+        // Data flash must not be erased when keeping settings.
+        let erases_data_flash = setup
+            .world
+            .take_requests()
+            .iter()
+            .any(|request| matches!(request, Request::BulkWrite(packet) if packet[0] == 0xA9));
+        assert_eq!(erases_data_flash, !keep_settings);
     }
 }
 
@@ -587,6 +596,7 @@ fn retries_after_the_cable_is_pulled() {
         ..setup.options(&image)
     };
     let failure = setup.flash(&options).unwrap_err();
+    assert_eq!(setup.ui.retries, 2);
     // Since the fault repeats on every attempt, the failure message gives the user a retry
     // command that reuses the saved settings.
     let help = failure.help.join("\n");

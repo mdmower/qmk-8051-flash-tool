@@ -6,9 +6,9 @@
 
 use std::time::Duration;
 
-use flash_core::UsbId;
 use flash_core::image::sh68f90a::{FIRMWARE_SIZE, FLASH_SIZE, MARKER};
 use flash_core::protocol::sinowealth::BOOTLOADER_ID;
+use flash_core::{HidChannel, UsbId};
 
 use super::{Reply, Request, program};
 
@@ -75,6 +75,14 @@ impl Sh68f90a {
             Mode::Nothing => None,
             Mode::Firmware(id) => Some(id),
             Mode::Bootloader { .. } => Some(BOOTLOADER_ID),
+        }
+    }
+
+    /// Both firmware and bootloader modes expose the Sinowealth feature-report interface.
+    pub fn hid_channel(&self) -> Option<HidChannel> {
+        match self.mode {
+            Mode::Nothing => None,
+            Mode::Firmware(_) | Mode::Bootloader { .. } => Some(HidChannel::Sinowealth),
         }
     }
 
