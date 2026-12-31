@@ -15,6 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use flash_core::recording::{Log, RecordingHost};
 use flash_core::{DriverProblem, Host};
 use flash_device::UsbHost;
+use flash_device::clock::LocalTime;
 
 use commands::FlashOptions;
 use failure::Failure;
@@ -111,7 +112,7 @@ impl LogOption {
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+            LocalTime::now()
         ));
         Ok(Some(log))
     }

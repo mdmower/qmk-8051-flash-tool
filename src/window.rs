@@ -15,6 +15,7 @@ use eframe::egui::{
 };
 use flash_core::image::Kind;
 use flash_core::{Cause, Connected, DriverProblem, Running};
+use flash_device::clock::LocalTime;
 use rfd::FileDialog;
 
 use crate::job::{Action, Settings, Stop};
@@ -543,7 +544,7 @@ impl Window {
             save.inner.clicked()
         });
         if saves_log.inner {
-            let date = chrono::Local::now().format("%Y-%m-%d");
+            let date = LocalTime::now().date();
             let name = format!("{}_{date}.log", env!("CARGO_PKG_NAME"));
             let folder = self.state.folder.clone();
             self.ask(ui.ctx(), frame, |dialog| {

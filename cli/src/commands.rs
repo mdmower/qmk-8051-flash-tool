@@ -12,6 +12,7 @@ use flash_core::{
     Cause, Connected, DriverProblem, Firmware, FirmwareFile, Host, Mcu, Running, connected,
     operation, settings,
 };
+use flash_device::clock::LocalTime;
 
 use crate::failure::Failure;
 use crate::files;
@@ -132,7 +133,11 @@ pub fn flash(host: &mut dyn Host, options: &FlashOptions, ui: &mut dyn Ui) -> Re
 
     let mut backup_warning = None;
     if keyboard.running == Running::Stock && !options.no_backup {
-        let file = NewFile::dated(&options.folder, &format!("{model}_stock"))?;
+        let file = NewFile::dated(
+            &options.folder,
+            &format!("{model}_stock"),
+            &LocalTime::now().date(),
+        )?;
         let path = save_backup(host, file, ui)?;
         let backup = flash_core::files::read(&path)?;
         match keyboard.mcu {
@@ -206,7 +211,11 @@ fn save_settings(
     options: &FlashOptions,
     ui: &mut dyn Ui,
 ) -> Result<PathBuf, Failure> {
-    let file = NewFile::dated(&options.folder, &format!("{model}_settings"))?;
+    let file = NewFile::dated(
+        &options.folder,
+        &format!("{model}_settings"),
+        &LocalTime::now().date(),
+    )?;
     let saved = settings::back_up(host, &mut |event| ui.event(event));
     ui.finish();
     let saved = saved?;

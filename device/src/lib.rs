@@ -4,6 +4,7 @@
 
 #[cfg(target_os = "linux")]
 mod bulk;
+pub mod clock;
 #[cfg(target_os = "linux")]
 mod descriptor;
 #[cfg(windows)]

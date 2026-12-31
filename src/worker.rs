@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use flash_core::recording::{Log, RecordingHost};
 use flash_core::{Cause, Connected, Event, Host, connected, operation};
+use flash_device::clock::LocalTime;
 
 use crate::job::{self, Cancel, Job, Monitor, Stage, Stop};
 
@@ -148,11 +149,7 @@ fn work(
     reporter: &Reporter,
 ) {
     let log = Log::new(reporter.log.clone());
-    log.note(format_args!(
-        "{}, {}",
-        crate::version(),
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-    ));
+    log.note(format_args!("{}, {}", crate::version(), LocalTime::now()));
     let mut host = new_host(None);
     let mut host = RecordingHost::new(host.as_mut(), log.clone());
     let mut keyboards = None;

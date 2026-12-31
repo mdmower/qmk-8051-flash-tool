@@ -16,6 +16,7 @@ use flash_core::{
     BulkDevice, Cause, Connected, Error, Event, Firmware, HidChannel, HidDevice, Host, Keyboard,
     KeyboardState, Mcu, Running, UsbDevice, connected, files, operation,
 };
+use flash_device::clock::LocalTime;
 
 #[derive(Debug)]
 pub enum Job {
@@ -448,7 +449,7 @@ fn save_backup(
     cancel: &Cancel,
     monitor: &mut dyn Monitor,
 ) -> Result<PathBuf, Stop> {
-    let file = NewFile::dated(folder, name)?;
+    let file = NewFile::dated(folder, name, &LocalTime::now().date())?;
     let mut host = CancelableHost { host, cancel };
     let backup = match operation::back_up(&mut host, &mut |event| monitor.event(event)) {
         Err(error) if is_canceled(&error) => return Err(Stop::Canceled),
@@ -469,7 +470,11 @@ fn save_settings(
     cancel: &Cancel,
     monitor: &mut dyn Monitor,
 ) -> Result<PathBuf, Stop> {
-    let file = NewFile::dated(folder, &format!("{}_settings", model.target))?;
+    let file = NewFile::dated(
+        folder,
+        &format!("{}_settings", model.target),
+        &LocalTime::now().date(),
+    )?;
     let saved = settings::back_up(host, &mut |event| monitor.event(event))?;
     if saved.restarted {
         cancel.check()?;

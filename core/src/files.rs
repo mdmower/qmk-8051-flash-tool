@@ -45,8 +45,8 @@ impl NewFile {
     }
 
     /// Uses `<name>_<date>.bin`, appending a number if that file already exists.
-    pub fn dated(folder: &Path, name: &str) -> Result<Self, FileError> {
-        let name = format!("{name}_{}", chrono::Local::now().format("%Y-%m-%d"));
+    pub fn dated(folder: &Path, name: &str, date: &str) -> Result<Self, FileError> {
+        let name = format!("{name}_{date}");
         let mut path = folder.join(format!("{name}.bin"));
         let mut number = 2;
         while path.exists() {
