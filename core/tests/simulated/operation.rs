@@ -18,7 +18,7 @@ use crate::images::{
     sh68f90a_running, sinowealth_bootloader,
 };
 use crate::sim::sh68f90a::Sh68f90a;
-use crate::sim::{Chip, Fault, World};
+use crate::sim::{Chip, Fault, Request, World};
 
 fn k580_firmware() -> Firmware {
     let image = ch555_qmk(keyboard("k580").qmk_id, 0x3000);
@@ -157,6 +157,55 @@ fn reports_a_keyboard_that_was_already_in_the_bootloader() {
     let help = error.help("run it again.").join("\n");
     assert!(help.contains("stays in bootloader mode"), "{help}");
     assert!(help.contains("To try again, run it again."), "{help}");
+}
+
+/// If a retry fails on the erase request, the incomplete first page from the first attempt may not
+/// have been erased, so the keyboard still must not be unplugged.
+#[test]
+fn keeps_an_incomplete_first_page_until_a_retry_writes() {
+    let world = k580_in_bootloader();
+    world.take_requests();
+    operation::flash(
+        &mut world.clone(),
+        &found(&world),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut |_| {},
+    )
+    .unwrap();
+    let first_page = world
+        .take_requests()
+        .iter()
+        .position(|request| matches!(request, Request::BulkWrite(data) if data[0] == 0xA5 && data[3..7] == [0; 4]))
+        .unwrap();
+
+    let world = k580_in_bootloader();
+    world.take_requests();
+    world.fail_at(first_page, Fault::Stall);
+    let mut retries = 0;
+    let mut report = |event| {
+        if let Event::Retrying { .. } = event {
+            retries += 1;
+            // Requests 0-5 are the write/read pairs for READ_CONFIG, IDENTIFY, and SET_KEY; request
+            // 6 is the erase.
+            world.take_requests();
+            world.fail_at(6, Fault::Stall);
+        }
+    };
+    let error = operation::flash(
+        &mut world.clone(),
+        &found(&world),
+        &k580_firmware(),
+        &DataFlash::Keep,
+        &mut report,
+    )
+    .unwrap_err();
+    assert_eq!(retries, 2);
+    assert_eq!(
+        error.keyboard,
+        KeyboardState::FirstPageIncomplete,
+        "{error}"
+    );
 }
 
 #[test]

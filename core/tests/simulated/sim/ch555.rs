@@ -61,6 +61,12 @@ pub struct Ch555 {
     pub saves_during_read: Option<(usize, usize)>,
     /// Number of stock firmware replies that do not reach the computer.
     pub lost_replies: usize,
+    /// Number of upcoming stock-firmware or raw HID requests whose reply is preceded by an input
+    /// report meant for another program (all programs with the interface open receive every
+    /// report).
+    pub foreign_reports: usize,
+    /// Count of raw HID requests QMK will answer before it stops responding.
+    pub raw_replies_left: Option<usize>,
     /// Flips a bit the next time this address is programmed.
     pub corrupt_address: Option<usize>,
     /// The end of every reply from the Evision bootloader.
@@ -75,6 +81,8 @@ pub struct Ch555 {
     /// Bytes 6-21 of the READ_CONFIG reply in xRAM. The WCH bootloader only overwrites them in
     /// sessions where it can read flash, allowing the checker to leave its result there.
     stale_reply: [u8; 16],
+    /// Queued input report belonging to another program, returned ahead of the next reply.
+    foreign: Option<Vec<u8>>,
     evision_bootloader: Vec<u8>,
     stock_app: Vec<u8>,
     mode: Mode,
@@ -117,12 +125,15 @@ impl Ch555 {
             raw_read: RawRead::Supported,
             saves_during_read: None,
             lost_replies: 0,
+            foreign_reports: 0,
+            raw_replies_left: None,
             corrupt_address: None,
             fingerprint: [0x00, 0x11, 0x22, 0x33],
             known_bootloader: true,
             esc_held: 0,
             power_failing: false,
             stale_reply: STALE_REPLY,
+            foreign: None,
             evision_bootloader: flash[..MARKER_ADDRESS].to_vec(),
             stock_app: flash[APP..CODE_SIZE].to_vec(),
             flash,
@@ -295,18 +306,29 @@ impl Ch555 {
                 assert!((1..=0x36).contains(&len), "read of {len} bytes");
                 assert_zeros(&report[7..]);
                 let offset = u16::from_le_bytes([report[5], report[6]]);
-                let address = usize::from(offset.wrapping_add(0xA700));
-                let mut reply = report.clone();
-                for (index, byte) in reply[8..8 + len].iter_mut().enumerate() {
-                    *byte = self.flash[(address + index) % FLASH_SIZE];
-                }
+                let read = |offset: u16| {
+                    let address = usize::from(offset.wrapping_add(0xA700));
+                    let mut reply = report.clone();
+                    reply[5..7].copy_from_slice(&offset.to_le_bytes());
+                    for (index, byte) in reply[8..8 + len].iter_mut().enumerate() {
+                        *byte = self.flash[(address + index) % FLASH_SIZE];
+                    }
+                    reply
+                };
+                let reply = read(offset);
                 if self.lost_replies > 0 {
                     self.lost_replies -= 1;
                     return (stock(None), Reply::done());
                 }
+                // Simulate a reply to an unrelated lighting-data read.
+                let foreign = read(offset ^ 0x0100);
+                self.queue_foreign(foreign);
                 (stock(Some(reply)), Reply::done())
             }
-            Request::Read => (stock(None), pending.map_or_else(Reply::none, Reply::data)),
+            Request::Read => match self.foreign.take() {
+                Some(foreign) => (stock(pending), Reply::data(foreign)),
+                None => (stock(None), pending.map_or_else(Reply::none, Reply::data)),
+            },
             _ => panic!("unexpected {request:02X?}"),
         }
     }
@@ -327,6 +349,16 @@ impl Ch555 {
                 assert_eq!(request[0], 0x82, "unknown command");
                 assert_zeros(&request[4..]);
                 let mut reply = vec![0; 33];
+                if let Some(left) = &mut self.raw_replies_left {
+                    if *left == 0 {
+                        return (None, Reply::done());
+                    }
+                    *left -= 1;
+                }
+                // Simulate VIA's unhandled-request reply triggered by another program.
+                let mut foreign = vec![0; 33];
+                foreign[1..5].copy_from_slice(&[0xFF, 0x12, 0x34, 0x05]);
+                self.queue_foreign(foreign);
                 match self.raw_read {
                     RawRead::NoReply => return (None, Reply::done()),
                     RawRead::RefusedWithEcho => {
@@ -338,8 +370,18 @@ impl Ch555 {
                 }
                 (Some(reply), Reply::done())
             }
-            Request::Read => (None, pending.map_or_else(Reply::none, Reply::data)),
+            Request::Read => match self.foreign.take() {
+                Some(foreign) => (pending, Reply::data(foreign)),
+                None => (None, pending.map_or_else(Reply::none, Reply::data)),
+            },
             _ => panic!("unexpected {request:02X?}"),
+        }
+    }
+
+    fn queue_foreign(&mut self, report: Vec<u8>) {
+        if self.foreign_reports > 0 {
+            self.foreign_reports -= 1;
+            self.foreign = Some(report);
         }
     }
 

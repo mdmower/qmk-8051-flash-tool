@@ -115,12 +115,25 @@ pub fn flash(
         KeyboardState::Unchanged
     };
     loop {
-        let mut error = match flash_once(host, firmware, data_flash, &mut target, report) {
+        let mut has_written = false;
+        let result = flash_once(host, firmware, data_flash, &mut target, &mut |event| {
+            has_written |= matches!(event, Event::Writing { .. });
+            report(event);
+        });
+        let mut error = match result {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
         // If an attempt fails before writing, keep the keyboard's prior state.
         if error.keyboard == KeyboardState::Unchanged {
+            error.keyboard = state;
+        }
+        // A failed erase request may never have reached the keyboard, so an incomplete first page
+        // from an earlier attempt remains incomplete until this attempt begins writing.
+        if state == KeyboardState::FirstPageIncomplete
+            && error.keyboard == KeyboardState::NeedsFlash
+            && !has_written
+        {
             error.keyboard = state;
         }
         state = error.keyboard;

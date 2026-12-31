@@ -21,7 +21,9 @@ const REPORT_LEN: usize = 32;
 const READ: u8 = 0x82;
 const REQUEST_LEN: usize = 4;
 const CHUNK: usize = REPORT_LEN - REQUEST_LEN;
-/// Status byte returned in byte 0 when firmware does not support a request.
+/// Byte 0 status returned when the firmware does not support a request. The remaining bytes are
+/// either zeroed or echo the request (older `via` keymaps only overwrite the command byte on
+/// unhandled requests).
 const REFUSED: u8 = 0xFF;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Firmware saves settings up to 3 seconds after the last change.
@@ -39,8 +41,8 @@ pub fn check_readable(host: &mut dyn Host, device: &UsbDevice) -> Result<(), Cau
 /// reply or refuse the request.
 fn probe(host: &mut dyn Host, hid: &mut dyn HidDevice) -> Result<(), Cause> {
     match read(host, hid, 0, 1)? {
-        Some(_) => Ok(()),
-        None => Err(Cause::OldFirmware),
+        Reply::Data(_) => Ok(()),
+        Reply::Refused | Reply::TimedOut => Err(Cause::OldFirmware),
     }
 }
 
@@ -118,23 +120,37 @@ fn read_range(
     while data.len() < range.len() {
         let address = range.start + data.len();
         let len = CHUNK.min(range.len() - data.len());
-        let reply = read(host, hid, address, len)?.ok_or_else(|| {
-            Cause::UnexpectedReply(format!("refused to read {len} bytes at 0x{address:04X}"))
-        })?;
+        let reply = match read(host, hid, address, len)? {
+            Reply::Data(reply) => reply,
+            Reply::Refused => {
+                let text = format!("refused to read {len} bytes at 0x{address:04X}");
+                return Err(Cause::UnexpectedReply(text));
+            }
+            Reply::TimedOut => {
+                let text = format!("no reply to a read of {len} bytes at 0x{address:04X}");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, text).into());
+            }
+        };
         data.extend_from_slice(&reply);
         progress(data.len(), range.len());
     }
     Ok(data)
 }
 
-/// Reads `len` bytes starting at `address`, ignoring input reports for other requests. Returns
-/// `None` if the firmware does not reply or refuses the request.
+enum Reply {
+    Data(Vec<u8>),
+    Refused,
+    TimedOut,
+}
+
+/// Reads `len` bytes from `address`. Because every process holding the raw HID interface receives
+/// all input reports, replies belonging to other requests (such as VIA traffic) are ignored.
 fn read(
     host: &mut dyn Host,
     hid: &mut dyn HidDevice,
     address: usize,
     len: usize,
-) -> Result<Option<Vec<u8>>, Cause> {
+) -> Result<Reply, Cause> {
     let [address_low, address_high] = (address as u16).to_le_bytes();
     let request = [READ, address_low, address_high, len as u8];
     let mut report = [0; 1 + REPORT_LEN];
@@ -144,21 +160,23 @@ fn read(
     loop {
         let remaining = deadline.saturating_sub(host.now());
         if remaining.is_zero() {
-            return Ok(None);
+            return Ok(Reply::TimedOut);
         }
         let reply = match hid.read(remaining) {
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(Reply::TimedOut),
             reply => reply?,
         };
         // Skip the leading report ID byte.
         let Some(reply) = reply.get(1..).filter(|reply| reply.len() == REPORT_LEN) else {
             continue;
         };
-        if reply[0] == REFUSED {
-            return Ok(None);
-        }
         if reply[..REQUEST_LEN] == request {
-            return Ok(Some(reply[REQUEST_LEN..REQUEST_LEN + len].to_vec()));
+            return Ok(Reply::Data(reply[REQUEST_LEN..REQUEST_LEN + len].to_vec()));
+        }
+        let (header, rest) = reply.split_at(REQUEST_LEN);
+        let echoes = header[1..] == request[1..] || header[1..].iter().all(|&byte| byte == 0);
+        if header[0] == REFUSED && echoes && rest.iter().all(|&byte| byte == 0) {
+            return Ok(Reply::Refused);
         }
     }
 }

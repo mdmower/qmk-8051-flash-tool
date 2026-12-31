@@ -117,6 +117,33 @@ fn detects_firmware_too_old_to_read() {
     }
 }
 
+/// Other programs sharing the raw HID interface (such as VIA) can generate input reports that the
+/// backup also receives.
+#[test]
+fn ignores_replies_meant_for_another_program() {
+    let world = running(&via_image("2026-12-19", ARRANGEMENT));
+    world.ch555().foreign_reports = 3;
+    let keyboard = connected::find(&mut world.clone()).unwrap();
+    operation::check_backup(&mut world.clone(), &keyboard).unwrap();
+    let backup = back_up(&world);
+    assert!(backup == world.flash()[..BACKUP_SIZE]);
+    assert_eq!(world.ch555().foreign_reports, 0);
+}
+
+#[test]
+fn reports_a_keyboard_that_stops_replying() {
+    let world = running(&via_image("2026-12-19", ARRANGEMENT));
+    world.ch555().raw_replies_left = Some(1);
+    let error = operation::back_up(&mut world.clone(), &mut |_| {})
+        .err()
+        .unwrap();
+    let text = error.to_string();
+    assert!(
+        text.contains("no reply to a read of 28 bytes at 0x0000"),
+        "{text}"
+    );
+}
+
 /// The app retries after any failure other than old firmware, since the OS may not have been ready
 /// to open the device.
 #[test]

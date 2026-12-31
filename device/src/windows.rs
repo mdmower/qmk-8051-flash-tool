@@ -233,7 +233,7 @@ fn hid_path(instance: &str) -> Option<String> {
 /// separate collections.
 pub fn open_hid(device: &UsbDevice, channel: HidChannel) -> io::Result<Box<dyn HidDevice>> {
     let not_found = |text| io::Error::new(io::ErrorKind::NotFound, text);
-    let node = find_node(device).ok_or_else(|| not_found("the keyboard was disconnected"))?;
+    let node = find_node(device).ok_or_else(crate::disconnected)?;
     let mut collections = Vec::new();
     for instance in descendants(node).into_iter().filter_map(instance_id) {
         let Some(path) = hid_path(&instance) else {
@@ -271,7 +271,7 @@ pub fn open_bulk(device: &UsbDevice, timeout: Duration) -> io::Result<Box<dyn Bu
     let deadline = Instant::now() + timeout;
     loop {
         let error = match find_node(device) {
-            None => io::Error::new(io::ErrorKind::NotFound, "the keyboard was disconnected"),
+            None => return Err(crate::disconnected()),
             Some(node) => {
                 let service = node_strings(node, CM_DRP_SERVICE).into_iter().next();
                 let (status, problem) = node_status(node);

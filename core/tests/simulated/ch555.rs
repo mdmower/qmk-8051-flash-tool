@@ -356,6 +356,17 @@ fn repeats_a_read_whose_reply_is_lost() {
     assert_eq!(error.keyboard, KeyboardState::Unchanged);
 }
 
+/// Lighting software sharing the stock HID interface can trigger unrelated input reports; the
+/// backup ignores them and re-sends its read request.
+#[test]
+fn ignores_stock_replies_for_other_reads() {
+    let world = stock_world(true);
+    world.ch555().foreign_reports = 2;
+    let backup = stock::back_up(&mut world.clone(), &mut |_| {}).unwrap();
+    assert!(backup == ch555_stock());
+    assert_eq!(world.ch555().foreign_reports, 0);
+}
+
 #[test]
 fn waits_for_a_computer_that_detects_keyboards_slowly() {
     for reads_after_jump in [true, false] {

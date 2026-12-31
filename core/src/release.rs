@@ -46,8 +46,15 @@ pub struct ViaDefinition {
 pub enum FirmwareFileError {
     Firmware(FirmwareError),
     Zip(ZipError),
-    ZippedFirmware { name: String, error: FirmwareError },
+    ZippedFirmware {
+        name: String,
+        error: FirmwareError,
+    },
     NoFirmware,
+    /// The zip contains multiple images for the same keymap.
+    DuplicateKeymap(String),
+    /// The zip contains images for multiple keyboards.
+    SeveralKeyboards,
 }
 
 impl From<FirmwareError> for FirmwareFileError {
@@ -69,6 +76,16 @@ impl fmt::Display for FirmwareFileError {
             Self::Zip(error) => write!(f, "Can't read the zip file: {error}"),
             Self::ZippedFirmware { name, error } => write!(f, "{name}: {error}"),
             Self::NoFirmware => write!(f, "The zip file doesn't contain any firmware"),
+            Self::DuplicateKeymap(name) => write!(
+                f,
+                "The zip file contains more than one image for the {name} keymap"
+            ),
+            Self::SeveralKeyboards => {
+                write!(
+                    f,
+                    "The zip file contains firmware for more than one keyboard"
+                )
+            }
         }
     }
 }
@@ -125,7 +142,17 @@ impl Release {
         if keymaps.is_empty() {
             return Err(FirmwareFileError::NoFirmware);
         }
+        let usb_id = keymaps[0].firmware.usb_id();
+        if keymaps
+            .iter()
+            .any(|keymap| keymap.firmware.usb_id() != usb_id)
+        {
+            return Err(FirmwareFileError::SeveralKeyboards);
+        }
         keymaps.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(pair) = keymaps.windows(2).find(|pair| pair[0].name == pair[1].name) {
+            return Err(FirmwareFileError::DuplicateKeymap(pair[0].name.clone()));
+        }
         Ok(Self {
             keymaps,
             via_definition,

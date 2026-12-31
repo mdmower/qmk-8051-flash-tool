@@ -83,8 +83,8 @@ impl Host for UsbHost {
     }
 }
 
-/// Retries `open` until it succeeds or the timeout expires, returning the last error on
-/// failure.
+/// Retries `open` until it succeeds or `timeout` elapses, returning the last error on failure.
+/// Stops immediately if the device was disconnected, since reopening it cannot succeed.
 pub(crate) fn retry<T>(
     timeout: Duration,
     mut open: impl FnMut() -> io::Result<T>,
@@ -92,8 +92,33 @@ pub(crate) fn retry<T>(
     let deadline = Instant::now() + timeout;
     loop {
         match open() {
-            Err(_) if Instant::now() < deadline => thread::sleep(OPEN_INTERVAL),
+            Err(error)
+                if error.kind() != io::ErrorKind::NotConnected && Instant::now() < deadline =>
+            {
+                thread::sleep(OPEN_INTERVAL);
+            }
             result => return result,
         }
+    }
+}
+
+/// Creates a `NotConnected` error for a disconnected device.
+pub(crate) fn disconnected() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the keyboard was disconnected")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn does_not_retry_a_disconnected_device() {
+        let mut calls = 0;
+        let result: io::Result<()> = retry(OPEN_TIMEOUT, || {
+            calls += 1;
+            Err(disconnected())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert_eq!(calls, 1);
     }
 }

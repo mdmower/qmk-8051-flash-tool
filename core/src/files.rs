@@ -4,8 +4,12 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Upper size limit accepted by `read`. Firmware images, backups, and release zips are much
+/// smaller, and the desktop app reads files on its UI thread.
+const MAX_READ_SIZE: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct FileError {
@@ -31,7 +35,18 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> FileError {
 }
 
 pub fn read(path: &Path) -> Result<Vec<u8>, FileError> {
-    fs::read(path).map_err(at(path))
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_READ_SIZE + 1).read_to_end(&mut data))
+        .map_err(at(path))?;
+    if data.len() as u64 > MAX_READ_SIZE {
+        let error = io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "the file is too large to be firmware, a backup, or a release zip",
+        );
+        return Err(at(path)(error));
+    }
+    Ok(data)
 }
 
 /// Path for a new file. The file isn't created until there is data to save.
@@ -73,4 +88,21 @@ impl NewFile {
 fn try_create(path: &Path) -> io::Result<()> {
     File::create_new(path)?;
     fs::remove_file(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_a_file_too_large_to_be_firmware() {
+        let path =
+            std::env::temp_dir().join(format!("flash-core-large-{}.bin", std::process::id()));
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_READ_SIZE + 1).unwrap();
+        let result = read(&path);
+        fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::FileTooLarge, "{error}");
+    }
 }

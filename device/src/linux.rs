@@ -80,10 +80,7 @@ fn hid_nodes(device: &UsbDevice) -> io::Result<Vec<(u8, PathBuf, ReportDescripto
     // listed.
     let id = hex_file(&directory, "idVendor").zip(hex_file(&directory, "idProduct"));
     if id != Some((device.id.vendor, device.id.product)) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "the keyboard was disconnected",
-        ));
+        return Err(crate::disconnected());
     }
     let mut nodes = Vec::new();
     for interface in subdirectories(&directory)? {

@@ -46,7 +46,7 @@ pub fn find(device: &UsbDevice) -> io::Result<nusb::DeviceInfo> {
                 && info.product_id() == device.id.product
                 && os::port(info).as_deref() == Some(device.port.as_str())
         })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the keyboard was disconnected"))
+        .ok_or_else(crate::disconnected)
 }
 
 impl BulkDevice for BulkEndpoints {

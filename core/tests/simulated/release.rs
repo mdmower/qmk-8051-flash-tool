@@ -61,6 +61,30 @@ fn rejects_zips_without_usable_firmware() {
 }
 
 #[test]
+fn rejects_zips_with_conflicting_images() {
+    let duplicate = zip(&[
+        ("redragon_k580_via.bin", &k580(0x2000)),
+        ("via.bin", &k580(0x3000)),
+    ]);
+    let error = open(&duplicate).unwrap_err();
+    assert!(
+        matches!(&error, FirmwareFileError::DuplicateKeymap(name) if name == "via"),
+        "{error}"
+    );
+
+    let k556 = ch555_qmk(keyboard("k556").qmk_id, 0x2000);
+    let mixed = zip(&[
+        ("redragon_k580_via.bin", &k580(0x2000)),
+        ("redragon_k556_via.bin", &k556),
+    ]);
+    let error = open(&mixed).unwrap_err();
+    assert!(
+        matches!(error, FirmwareFileError::SeveralKeyboards),
+        "{error}"
+    );
+}
+
+#[test]
 fn opens_single_images() {
     for (name, data) in [
         ("image.bin", k580(0x2000)),
