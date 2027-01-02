@@ -3,6 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -117,3 +118,55 @@ jobs:
         with:
           name: screenshot-${{ matrix.target }}
           path: screenshot.png
+
+  release:
+    name: Draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "qmk-8051-flash-tool") | .version')
+          if [[ $TAG != "v$version" ]]; then
+            echo "Tag $TAG doesn't match version $version in Cargo.toml." >&2
+            exit 1
+          fi
+
+      - name: Download the executables
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qmk-8051-flash-tool-*
+          path: dist
+
+      - name: Make the zips
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir zips
+          for dir in dist/qmk-8051-flash-tool-*; do
+            target=${dir#dist/qmk-8051-flash-tool-}
+            # actions/upload-artifact drops file permissions, leaving downloaded files at mode 644.
+            # Restore +x before zipping.
+            if [[ $target == linux-* ]]; then
+              chmod +x "$dir/qmk-8051-flash-cli" "$dir/qmk-8051-flash-tool"
+            fi
+            (cd "$dir" && zip -X "$GITHUB_WORKSPACE/zips/qmk-8051-flash-tool_${TAG#v}_$target.zip" ./*)
+          done
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "" zips/*.zip

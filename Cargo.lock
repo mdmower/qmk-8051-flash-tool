@@ -1256,7 +1256,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "flash-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "md-5",
  "sha2",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "flash-device"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "flash-core",
  "libc",
@@ -2804,7 +2804,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qmk-8051-flash-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "qmk-8051-flash-tool"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dirs",
  "eframe",

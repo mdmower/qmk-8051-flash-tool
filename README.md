@@ -3,11 +3,19 @@
 A desktop app and command-line tool for backing up keyboards and flashing
 [qmk-8051](https://github.com/mdmower/qmk-8051) firmware on Windows and Linux.
 
-**Not ready to use yet.** There are no releases, so follow the [qmk-8051 download
-instructions](https://github.com/mdmower/qmk-8051#download) in the meantime.
-
 This is an unofficial tool and isn't affiliated with or endorsed by QMK. For the official QMK flasher, see [QMK
 Toolbox](https://github.com/qmk/qmk_toolbox).
+
+## Download
+
+Download the zip for your PC from the [releases page](https://github.com/mdmower/qmk-8051-flash-tool/releases): `windows-x64` or `linux-x64` for most PCs, and `windows-arm64` or `linux-arm64` if yours has an ARM processor. Each zip contains the desktop app (`qmk-8051-flash-tool`), the command-line tool (`qmk-8051-flash-cli`), and license files. Unzip it and run the app. There's nothing to install.
+
+### Windows driver for CH555 keyboards
+
+On Windows, if you have a CH555 keyboard (K551, K552, K556, K580, K582, or K589), you'll need two things before flashing:
+
+- The libusb-win32 driver for the WCH bootloader. Install it with [Zadig](https://zadig.akeo.ie) by following the [qmk-8051 WCH ISP bootloader guide](https://github.com/mdmower/qmk-8051/blob/mcs51/docs/wch_isp_bootloader.md#requirements).
+- The Microsoft [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) v14 for your processor (x64 or ARM64). Zadig doesn't mention it, but the libusb-win32 version it installs (1.4.0.0) needs this runtime ([libusb-win32 issue #81](https://github.com/mcuee/libusb-win32/issues/81)).
 
 ## Desktop app
 
