@@ -3,6 +3,8 @@
 A desktop app and command-line tool for backing up keyboards and flashing
 [qmk-8051](https://github.com/mdmower/qmk-8051) firmware on Windows and Linux.
 
+![QMK-8051 Flash Tool after updating QMK on a Redragon K580RGB Vata, with its settings preserved](assets/promo.png)
+
 This is an unofficial tool and isn't affiliated with or endorsed by QMK. For the official QMK flasher, see [QMK
 Toolbox](https://github.com/qmk/qmk_toolbox).
 
@@ -19,9 +21,9 @@ On Windows, if you have a CH555 keyboard (K551, K552, K556, K580, K582, or K589)
 
 ## Desktop app
 
-Connect your keyboard and open a `qmk-8051` release zip, a firmware image, or a backup. The app can install or update
-QMK, or restore a backup of your stock firmware. It saves a backup before replacing the stock firmware, and keeps your
-settings during QMK updates if your keyboard supports it.
+Connect your keyboard and open a `qmk-8051` release zip, a firmware image, or a backup. From there, you can back up your
+current firmware, install QMK, update QMK, or restore a firmware backup. The app supports carrying over settings when
+updating QMK so long as your keyboard is running `qmk-8051` 0.35.2-mcs51.3 or later.
 
 ## Command line
 
@@ -30,19 +32,38 @@ settings during QMK updates if your keyboard supports it.
 | Command | What it does |
 |---|---|
 | `list` | Lists connected keyboards and their current firmware |
-| `check FILE` | Shows which keyboard a firmware file is for |
+| `check FILE` | Shows which keyboard a firmware file is for, and lists the keymaps in a release zip |
 | `backup FILE` | Saves a copy of the keyboard's flash memory |
 | `flash FILE` | Installs, updates, or restores firmware |
 | `install-udev-rules` | Installs udev rules for keyboard access (Linux only) |
 
-`FILE` can be a release zip, a firmware image, or a backup. When flashing from a release zip, pass `--keymap` to pick
-the keymap you want:
+`FILE` can be a release zip, a firmware image, or a backup. When flashing from a release zip, pass `--keymap` with one
+of the keymap names that `check` lists:
+
+Linux:
 
 ```
-qmk-8051-flash-cli flash redragon_k580_0.35.2-mcs51.1.zip --keymap via
+./qmk-8051-flash-cli flash redragon_k580_0.35.2-mcs51.3.zip --keymap via
 ```
 
-Run `qmk-8051-flash-cli flash --help` to see other options, such as keeping your settings during an update.
+Windows PowerShell:
+
+```
+.\qmk-8051-flash-cli.exe flash redragon_k580_0.35.2-mcs51.3.zip --keymap via
+```
+
+If the keyboard is running stock firmware, `flash` backs it up to the current directory first (pass `--no-backup` to
+skip this). You need that file if you ever want to restore the stock firmware.
+
+By default, `flash` resets your settings to defaults when updating QMK, including your VIA layout and
+macros. Pass `--keep-settings` to preserve them; this also saves a backup with those settings to the current directory.
+To load settings from an existing backup instead, pass `--settings FILE`. Flashing a backup from a keyboard running QMK
+restores the settings stored in it.
+
+Using `--keep-settings`, or running `backup` when QMK is already installed, requires `qmk-8051` 0.35.2-mcs51.3 or later
+on the keyboard.
+
+Run `qmk-8051-flash-cli flash --help` to see other options.
 
 ## License
 
